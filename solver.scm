@@ -1,0 +1,309 @@
+;;;; solver.scm
+;;;;
+;;;; An initial value problem solver for y' = f(t, y) built from an
+;;;; explicit Runge-Kutta stepper (ode-erk), a step-size controller
+;;;; (ode-control) and a vector space (ode-vspace).
+;;;;
+;;;; The interface follows CVODE/ARKODE so that other backends (the
+;;;; SUNDIALS bindings) can implement the same operations:
+;;;;
+;;;;   (solver-init! s t0 y0)          start a new problem
+;;;;   (solver-advance! s tout yout)   integrate to tout, write y(tout)
+;;;;   (solver-advance! s tout yout 'one-step)
+;;;;                                   take one accepted step, write y
+;;;;   (solver-interpolate! s t out)   dense output within the last step
+;;;;   (solver-reinit! s t y)          restart from a new state
+;;;;   (solver-set-stop-time! s t)     never step past t
+;;;;   (solver-statistics s)           steps, rejections, f evaluations
+;;;;
+;;;; In normal mode the solver steps past tout as long as no stop time
+;;;; or scheduled time intervenes, and obtains y(tout) from the dense
+;;;; output, as CVODE does.
+;;;;
+;;;; Scheduled times.  Two kinds of times known in advance can be
+;;;; registered:
+;;;;
+;;;;   - jump times, where the right-hand side is discontinuous (a
+;;;;     stimulus switching on, a synaptic input arriving).  The solver
+;;;;     ends a step at the largest float below the jump time and begins
+;;;;     the next step at the smallest float above it, so that no stage
+;;;;     ever straddles the discontinuity; the first stage of the next
+;;;;     step is evaluated afresh (no FSAL reuse across a jump).  The
+;;;;     right-hand side is taken to be right-continuous: f evaluated at
+;;;;     or after the jump time gives the post-jump value.
+;;;;
+;;;;   - step times, where the solver must land exactly (a recording
+;;;;     grid, a protocol boundary) without any discontinuity.
+;;;;
+;;;; A step shortened to reach a scheduled time does not shrink the next
+;;;; step: the controller's earlier proposal is kept if it was larger.  A
+;;;; step that would stop short of a boundary by less than a millionth of
+;;;; its length is stretched to reach it, so that rounding in t never
+;;;; leaves a sliver step behind.
+;;;;
+;;;; Output times.  For a method with a continuous extension, normal mode
+;;;; steps past tout and evaluates the extension there.  A method without
+;;;; one has only the cubic Hermite fallback, whose error can exceed the
+;;;; method's own by orders of magnitude at large steps; for such methods
+;;;; normal mode lands on tout exactly instead.
+;;;;
+;;;; Fixed-step mode (fixed-step: h) takes steps of size h without error
+;;;; control, still honouring tout, stop and scheduled times.
+;;;;
+;;;; Minimum step.  A step of size hmin or less is accepted even when its
+;;;; error estimate exceeds the tolerance, so that integration continues
+;;;; through a region the tolerance cannot be met in; each such step is
+;;;; counted as hmin-accepts in the statistics.
+;;;;
+;;;; Dense output is available on the last accepted step [t0, t1] only,
+;;;; widened by a few units of rounding so that the left limit at a jump
+;;;; (just below the jump time) and y at t (just above it) can be read.
+
+(module ode-solver
+
+  (ode-solver? solver-init! solver-advance! solver-interpolate! solver-reinit!
+   solver-set-stop-time! solver-set-tolerances! solver-add-jump-times!
+   solver-add-step-times! solver-statistics solver-t solver-y solver-h
+   solver-last-step-bounds solver-stepper
+   make-ode-solver)
+
+  (import (scheme base) (chicken base) (chicken flonum) (chicken fixnum)
+          (only (chicken sort) sort merge)
+          srfi-1 srfi-4 yasos mathh
+          ode-vspace ode-tableau ode-erk ode-control)
+
+  (define-predicate ode-solver?)
+  (define-operation (solver-init! s t0 y0))
+  ;; mode: 'normal or 'one-step (see solver-advance!).
+  (define-operation (solver-advance-mode! s tout yout mode))
+  (define-operation (solver-interpolate! s t out))
+  (define-operation (solver-reinit! s t y))
+  (define-operation (solver-set-stop-time! s t))
+  (define-operation (solver-set-tolerances! s rtol atol))
+  (define-operation (solver-add-jump-times! s ts))
+  (define-operation (solver-add-step-times! s ts))
+  (define-operation (solver-statistics s))
+  (define-operation (solver-t s))
+  (define-operation (solver-y s))
+  (define-operation (solver-h s))
+  ;; (values t0 t1) of the last accepted step.
+  (define-operation (solver-last-step-bounds s))
+  (define-operation (solver-stepper s))
+
+  (define (solver-advance! s tout yout #!optional (mode 'normal))
+    (solver-advance-mode! s tout yout mode))
+
+  (define (prev-float x) (nextafter x -inf.0))
+  (define (next-float x) (nextafter x +inf.0))
+
+  ;; Build a solver for y' = f(t, y).
+  ;;   tab        an explicit tableau
+  ;;   rhs!       (lambda (t y ydot) ...) writes f(t, y) into ydot
+  ;;   n          dimension of y
+  ;;   rtol atol  relative and absolute tolerances
+  ;;   kernel     'fast (flonum kernel) or 'rcl (common-denominator kernel)
+  ;;   vspace     vector space for y; an f64vector space of size n by default
+  ;;   h0         first step size; estimated from f when #f
+  ;;   hmax hmin  step size bounds (see Minimum step above)
+  ;;   fixed-step a step size to use without error control, or #f
+  ;;   norm       'wrms or 'max error norm
+  ;;   controller 'pi, 'i, or a controller object
+  ;;   max-steps  bound on steps per call to solver-advance!
+  (define (make-ode-solver tab rhs! n #!key (rtol 1e-6) (atol 1e-9) (kernel 'fast)
+                           (vspace #f) (h0 #f) (hmax +inf.0) (hmin 0.0) (fixed-step #f)
+                           (norm 'wrms) (controller 'pi) (max-steps 1000000))
+    (let* ((vs (or vspace (make-f64-vspace n)))
+           (st (case kernel
+                 ((fast) (make-erk-stepper tab vs))
+                 ((rcl) (make-rcl-stepper tab n))
+                 (else (error 'make-ode-solver "unknown kernel" kernel))))
+           (q (let ((pe (stepper-embedded-order st)))
+                (if pe (min pe (stepper-order st)) (stepper-order st))))
+           (ctl (if (controller? controller)
+                    controller
+                    (make-pi-controller q kind: controller)))
+           (adaptive (and (not fixed-step) (stepper-embedded-order st) #t))
+           ;; Without a continuous extension the dense output is only the
+           ;; cubic Hermite fallback; land on output times exactly rather
+           ;; than lose the method's accuracy there.
+           (exact-tout (not (tableau-dense tab)))
+           (y (vspace-new vs)) (yprev (vspace-new vs)) (ynew (vspace-new vs))
+           (err (vspace-new vs)) (w (vspace-new vs))
+           (tmp1 (vspace-new vs)) (tmp2 (vspace-new vs))
+           (t 0.0) (tprev 0.0) (tend 0.0) (h 0.0)   ; last step: [tprev, tend]
+           (initialized #f) (have-step #f)
+           (tstop +inf.0)
+           (jumps '()) (steps '())        ; sorted lists of pending times
+           (nsteps 0) (nreject 0) (nfe 0) (nhmin 0))
+
+      (unless (or fixed-step (stepper-embedded-order st))
+        (error 'make-ode-solver
+               "the method has no error estimate; give fixed-step: h" (tableau-name tab)))
+
+      (define (drop-before ts t0) (drop-while (lambda (x) (fp<= x t0)) ts))
+
+      ;; Next boundary strictly after t: (values time kind) or (values #f #f).
+      (define (next-boundary)
+        (let ((j (and (pair? jumps) (car jumps)))
+              (s (and (pair? steps) (car steps))))
+          (cond ((and j (or (not s) (fp<= j s)) (fp<= j tstop)) (values j 'jump))
+                ((and s (fp<= s tstop)) (values s 'step))
+                ((fp< tstop +inf.0) (values tstop 'stop))
+                (else (values #f #f)))))
+
+      (define (start-step-size)
+        (cond (fixed-step fixed-step)
+              (h0 h0)
+              (else
+               (rhs! t y tmp1)
+               (set! nfe (fx+ nfe 1))
+               (let-values (((h1 n1) (initial-step-size vs rhs! t y tmp1 (stepper-order st)
+                                                        rtol atol tmp2 err w hmax: hmax)))
+                 (set! nfe (fx+ nfe n1))
+                 h1))))
+
+      ;; Take one accepted step (retrying after rejections).  tlimit, if
+      ;; not #f, is an extra time to land on exactly (an output time).
+      ;; Returns the kind of boundary landed on ('jump, 'step, 'stop,
+      ;; 'tout) or #f.
+      (define (one-step! tlimit)
+        (let retry ((tries 0))
+          (when (fx> tries 100)
+            (error 'solver-advance! "too many rejected steps" t h))
+          (let-values (((b kind)
+                        (let-values (((b kind) (next-boundary)))
+                          (if (and tlimit (fp> tlimit t) (or (not b) (fp< tlimit b)))
+                              (values tlimit 'tout)
+                              (values b kind)))))
+            (let* ((htry (fpmin h hmax))
+                   ;; target end point: a jump is approached from below
+                   (bend (and b (if (eq? kind 'jump) (prev-float b) b)))
+                   (clipped (and bend (fp>= (fp+ t (fp* htry (fp+ 1.0 1e-6))) bend)))
+                   (htry (if clipped (fp- bend t) htry)))
+              (when (fp<= htry 0.0)
+                (error 'solver-advance! "step size underflow" t h))
+              (set! nfe (fx+ nfe (stepper-step! st rhs! t y htry ynew (and adaptive err))))
+              (let ((enorm (if adaptive (error-norm vs norm err y ynew w rtol atol) 0.0)))
+                (cond
+                 ((and adaptive (fp> enorm 1.0) (fp> htry hmin))
+                  (set! nreject (fx+ nreject 1))
+                  (set! h (fpmax hmin (controller-propose ctl htry enorm #f)))
+                  (retry (fx+ tries 1)))
+                 (else
+                  (when (and adaptive (fp> enorm 1.0)) (set! nhmin (fx+ nhmin 1)))
+                  (stepper-accept! st)
+                  (vspace-copy! vs yprev y)
+                  (vspace-copy! vs y ynew)
+                  (set! tprev t)
+                  (set! t (if clipped bend (fp+ t htry)))
+                  (set! tend t)
+                  (set! have-step #t)
+                  (set! nsteps (fx+ nsteps 1))
+                  (unless fixed-step
+                    (let ((hn (if adaptive (controller-propose ctl htry enorm #t) htry)))
+                      (set! h (if clipped (fpmax hn h) hn))))
+                  (cond ((not clipped) #f)
+                        ((eq? kind 'jump)
+                         (set! jumps (cdr jumps))
+                         (stepper-invalidate! st)
+                         (controller-reset! ctl)
+                         'jump)
+                        ((eq? kind 'step) (set! steps (cdr steps)) 'step)
+                        (else kind)))))))))
+
+      ;; Move t across a jump that the last step ended just below.
+      (define (cross-jump! landed)
+        (when (eq? landed 'jump)
+          (set! t (next-float (next-float t)))
+          (set! jumps (drop-before jumps (prev-float t)))
+          (set! steps (drop-before steps (prev-float t)))))
+
+      (object
+       ((ode-solver? self) #t)
+       ((solver-stepper self) st)
+       ((solver-t self) t)
+       ((solver-y self) y)
+       ((solver-h self) h)
+       ((solver-last-step-bounds self) (values tprev tend))
+
+       ((solver-init! self t0 y0)
+        (set! t (inexact t0))
+        (vspace-copy! vs y y0)
+        (stepper-invalidate! st)
+        (controller-reset! ctl)
+        (set! jumps (drop-before jumps t))
+        (set! steps (drop-before steps t))
+        (set! nsteps 0) (set! nreject 0) (set! nfe 0) (set! nhmin 0)
+        (set! h (start-step-size))
+        (set! have-step #f)
+        (set! initialized #t))
+
+       ((solver-reinit! self t1 y1)
+        (set! t (inexact t1))
+        (vspace-copy! vs y y1)
+        (stepper-invalidate! st)
+        (controller-reset! ctl)
+        (set! jumps (drop-before jumps t))
+        (set! steps (drop-before steps t))
+        (set! have-step #f))
+
+       ((solver-set-stop-time! self ts) (set! tstop (inexact ts)))
+       ((solver-set-tolerances! self r a) (set! rtol r) (set! atol a))
+       ((solver-add-jump-times! self ts)
+        (set! jumps (merge jumps (sort (map inexact ts) <) <))
+        (when initialized (set! jumps (drop-before jumps t))))
+       ((solver-add-step-times! self ts)
+        (set! steps (merge steps (sort (map inexact ts) <) <))
+        (when initialized (set! steps (drop-before steps t))))
+
+       ((solver-statistics self)
+        `((steps . ,nsteps) (rejected . ,nreject) (rhs-evaluations . ,nfe)
+          (hmin-accepts . ,nhmin)))
+
+       ((solver-interpolate! self tq out)
+        (unless have-step (error 'solver-interpolate! "no step taken yet"))
+        (let* ((hh (fp- tend tprev))
+               (tol (fp* 100.0 (fp* flonum-epsilon (fp+ (fpabs tend) hh)))))
+          (cond ((or (fp< tq (fp- tprev tol)) (fp> tq (fp+ tend tol)))
+                 (error 'solver-interpolate! "time outside the last step" tq tprev tend))
+                ((fp<= tq tprev) (vspace-copy! vs out yprev))
+                ((fp>= tq tend) (vspace-copy! vs out y))
+                (else
+                 (set! nfe (fx+ nfe (stepper-dense! st rhs! (fp/ (fp- tq tprev) hh)
+                                                     tprev hh yprev y out)))))
+          out))
+
+       ((solver-advance-mode! self tout yout mode)
+        (unless initialized (error 'solver-advance! "solver not initialized"))
+        (let ((tout (inexact tout)))
+          (case mode
+            ((one-step)
+             ;; at the stop time there is nothing left to step over
+             (when (fp< t tstop) (cross-jump! (one-step! #f)))
+             (vspace-copy! vs yout y)
+             t)
+            ((normal)
+             (when (fp> tout tstop)
+               (error 'solver-advance! "tout is beyond the stop time" tout tstop))
+             (let loop ((k 0))
+               (cond
+                ((fp>= t tout)
+                 (if (fp= t tout) (vspace-copy! vs yout y) (solver-interpolate! self tout yout))
+                 tout)
+                ((fx>= k max-steps) (error 'solver-advance! "max-steps reached" t))
+                (else
+                 ;; never cross tout by more than the dense output can reach
+                 (let ((landed (one-step! (and exact-tout tout))))
+                   ;; The step ended just below a jump; once crossed, the
+                   ;; dense output of this step is lost, so read tout first
+                   ;; if it lies within the step or in the gap at the jump.
+                   (cond ((and (eq? landed 'jump) (fp<= tout (next-float (next-float t))))
+                          (if (fp< tout t)
+                              (solver-interpolate! self tout yout)
+                              (vspace-copy! vs yout y))
+                          (cross-jump! landed)
+                          tout)
+                         (else (cross-jump! landed) (loop (fx+ k 1)))))))))
+            (else (error 'solver-advance! "unknown mode" mode))))))))
+
+) ; end module ode-solver

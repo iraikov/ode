@@ -1,0 +1,36 @@
+;;;; -*- Hen -*-
+
+((synopsis "Denotational ODE and hybrid ODE solvers from declarative Butcher tableaus.")
+ (license "GPL-3")
+ (category math)
+ (author "Ivan Raikov")
+ (version "0.1")
+ (dependencies srfi-1 srfi-4 srfi-69 datatype matchable yasos mathh)
+ (test-dependencies test)
+ (components
+  (extension ode-coeff
+             (source "coeff.scm")
+             (csc-options "-O2" "-d1"))
+  (extension ode-tableau
+             (source "tableau.scm")
+             (component-dependencies ode-coeff)
+             (csc-options "-O2" "-d1"))
+  (extension ode-tableau-catalog
+             (source "catalog.scm")
+             (component-dependencies ode-tableau)
+             (csc-options "-O2" "-d1"))
+  (extension ode-vspace
+             (source "vspace.scm")
+             (csc-options "-O3" "-d1"))
+  (extension ode-erk
+             (source "erk.scm")
+             (component-dependencies ode-vspace ode-tableau)
+             (csc-options "-O3" "-d1"))
+  (extension ode-control
+             (source "control.scm")
+             (component-dependencies ode-vspace)
+             (csc-options "-O3" "-d1"))
+  (extension ode-solver
+             (source "solver.scm")
+             (component-dependencies ode-vspace ode-tableau ode-erk ode-control)
+             (csc-options "-O3" "-d1"))))

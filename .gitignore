@@ -1,0 +1,15 @@
+# CHICKEN build outputs
+*.so
+*.o
+*.link
+*.import.scm
+*.build.sh
+*.install.sh
+
+# editor backups
+*~
+\#*#
+.#*
+
+# published papers kept locally for reference
+ref/*.pdf
