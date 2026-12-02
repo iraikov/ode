@@ -202,6 +202,58 @@
     (test "near-simultaneous: winner tracks time, not index" 1
           (cdr (run (list (crossing (+ cmid float-eps)) (crossing cmid)) 10)))))
 
+(test-group "root search buffers and retry size"
+  ;; Exact linear drift y' = 1 from y = x = 0 with h = maxstep = 0.5; the
+  ;; engine's interpolant shares one buffer, as salt's does.
+  (import yasos)
+  (define h0 0.5)
+  (define (close? a b) (<= (abs (- a b)) (* 16.0 float-eps (max (abs b) 1.0))))
+  (define stepper
+    (object
+     ((stepper-step! self f t y h ynew err)
+      (f64vector-set! ynew 0 (fp+ (f64vector-ref y 0) h)) (f64vector-set! err 0 0.0) 0)
+     ((stepper-salt-error! self err abstol reltol) err)
+     ((stepper-dense! self f theta t0 h y0 y1 out)
+      (f64vector-set! out 0 (fp+ (f64vector-ref y0 0) (fp* theta h))) 0)))
+  (define (found-state c0 c1)
+    (let* ((m (make-hybrid-model
+               n: 1 nev: 2
+               rhs!: (lambda (t y d r ydot) (f64vector-set! ydot 0 1.0))
+               cond!: (lambda (t y e d r eout)
+                        (f64vector-set! eout 0 (fp- t c0))
+                        (f64vector-set! eout 1 (fp- t c1))
+                        eout)
+               pos!: (lambda (t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)))
+           (eng (make-salt-engine m #f stepper: stepper)))
+      (let-values (((step sch) (make-hybrid-integral m engine: eng)))
+        (let loop ((st (make-hybrid-state m sch 0.0 (f64vector 0.0) h0 e0: (f64vector (- c0) (- c1))))
+                   (k 0))
+          (cond ((eq? (hybrid-root-tag (hybrid-state-ref sch st 'root)) 'found)
+                 (list (hybrid-state-ref sch st 'x) (hybrid-state-ref sch st 'y)
+                       (hybrid-state-ref sch st 'e)))
+                ((> k 10) #f)
+                (else (loop (step st) (+ k 1))))))))
+
+  ;; Two Mid crossings, the earlier at the higher index (located first):
+  ;; the located state belongs to the located time.
+  (let ((res (found-state (* 0.6 h0) (* 0.4 h0))))
+    (test-assert (format "two Mid crossings: located state matches located time ~a" res)
+                 (and res (close? (car res) (* 0.4 h0))
+                      (close? (f64vector-ref (cadr res) 0) (car res)))))
+  ;; A Near crossing at index 0 wins over a Mid at index 1 located first:
+  ;; the state keeps the end-of-step threshold values.
+  (let ((res (found-state 0.0 (* 0.4 h0))))
+    (test-assert (format "Near after Mid keeps end-of-step thresholds ~a" res)
+                 (and res (close? (f64vector-ref (caddr res) 1) (* 0.6 h0)))))
+
+  ;; A rejected step's retry is a fraction of the step attempted, even when
+  ;; the stored step size is larger.
+  (let ((next (salt-controller (f64vector 4.0) 0.001
+                               (make-controller-state #t 0.4 0.4 0.0 +inf.0) 0.5)))
+    (test-assert "controller: rejected" (not (controller-state-accepted? next)))
+    (test "controller: retry is 0.9 * 4^-1/4 of the attempted step"
+          (* 0.9 (expt 4.0 -0.25) 0.001) (controller-state-h next))))
+
 (test-group "closed-form event times, DOPRI5"
   ;; Collects the times of RootFound states up to tmax.
   (define (event-times m tmax #!key (y0 #f) (e0 #f) (d0 #f) (r0 #f) (abstol 1e-10) (reltol 1e-10)

@@ -125,17 +125,18 @@
           0.0)))
 
   ;; Updates controller state prev from the scaled error estimate es of
-  ;; the last step: rejects it when the norm exceeds 1, and proposes the
-  ;; next step size from the previous one, bounded by maxstep below and
-  ;; float-eps above.
-  (define (salt-controller es prev maxstep)
+  ;; the step just attempted with size h: rejects it when the norm
+  ;; exceeds 1 and proposes a retry that is a fraction of h; otherwise
+  ;; proposes the next step size from the previous proposal.  Proposals
+  ;; are bounded by maxstep above and float-eps below.
+  (define (salt-controller es h prev maxstep)
     (let ((cerr (salt-error-norm es))
           (h-prev (controller-state-h prev))
           (tevent (controller-state-tevent prev)))
       (if (fp> cerr 1.0)
           (let* ((cst-next (fp* 0.9 (fpexpt cerr -0.25)))
-                 (ratio (if (fp> h-prev float-eps) (fpmax cst-next 0.1) (fpmin cst-next 0.1)))
-                 (h-next (fpmax (fpmin (fp* ratio h-prev) maxstep) float-eps)))
+                 (ratio (if (fp> h float-eps) (fpmax cst-next 0.1) (fpmin cst-next 0.1)))
+                 (h-next (fpmax (fpmin (fp* ratio h) maxstep) float-eps)))
             (make-controller-state #f h-next cerr cerr tevent))
           (let* ((k (fpexpt (fp/ 5.0 0.9) (fp/ 1.0 -0.2)))
                  (ratio (if (fp> cerr k) (fp* 0.9 (fpexpt cerr -0.2)) 2.0))
@@ -360,6 +361,8 @@
            (st (or stepper (make-rcl-stepper tab n)))
            (err (make-f64vector n 0.0))
            (yi (make-f64vector n 0.0))
+           ;; scratch for the conditions evaluated during root finding
+           (etmp (make-f64vector (hybrid-model-nev m) 0.0))
            (last-out #f)
            (rhs! (hybrid-model-rhs! m))
            (cond! (hybrid-model-cond! m))
@@ -379,7 +382,7 @@
             (error 'adapt-step! "convergence error in adaptive stepper" x h))
           (stepper-step! st f x y h yout err)
           (stepper-salt-error! st err abstol reltol)
-          (let ((cst2 (salt-controller err cst maxstep)))
+          (let ((cst2 (salt-controller err h cst maxstep)))
             (set! last-out yout)
             (if (controller-state-accepted? cst2)
                 (values yout h cst2 st)
@@ -395,7 +398,7 @@
 
       (define (detect h w x cx y e x2 cx2 y2 e2 d r enext excl)
         (let ((res (rootval finterp
-                            (lambda (ex ey) (cond! ex ey e d r enext))
+                            (lambda (ex ey) (cond! ex ey e d r etmp))
                             h w x cx y e x2 cx2 y2 e2 excl)))
           (if res
               (match res

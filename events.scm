@@ -37,7 +37,7 @@
    event-locator? make-event-locator locator-scan locator-refine locator-count)
 
   (import (scheme base) (chicken base) (chicken flonum) (chicken fixnum)
-          srfi-1 srfi-4 datatype yasos)
+          srfi-1 srfi-4 datatype matchable yasos)
 
   ;;;; ------------------------------------------------------------
   ;;;; Tolerant comparisons and compensated summation
@@ -138,10 +138,11 @@
   ;;
   ;;   finterp  (lambda (h w x y) ...) returning a procedure of theta
   ;;            that gives the interpolated state at x + theta h.  The
-  ;;            states it returns may share one buffer; that buffer is
-  ;;            read only after the last call, as the runtime does.
+  ;;            states it returns may share one buffer.
   ;;   cond-at  (lambda (x y) ...) returning the threshold values at
-  ;;            (x, y).
+  ;;            (x, y).  Only one element is read from each result, at
+  ;;            once, so cond-at may reuse a scratch buffer of its own; it
+  ;;            must not write into a buffer the caller still holds.
   ;;   h w      the step size and stage data of the step.
   ;;   x cx y e     time, compensation, state and thresholds at the start.
   ;;   x2 cx2 y2 e2 the same at the end.
@@ -152,13 +153,16 @@
   ;; state.  Crossings are visited in posdetect's order; a Near crossing
   ;; replaces any earlier result, a Far crossing is kept only if nothing
   ;; was found before it, and a Mid crossing replaces an earlier result
-  ;; only if it lies at an earlier time.
+  ;; only if it lies at an earlier time.  A Mid winner's state is
+  ;; interpolated once, after all crossings have been compared.
   (define (rootval finterp cond-at h w x cx y e x2 cx2 y2 e2 excl)
     (let ((lst (posdetect x e x2 e2 excl)))
       (and (pair? lst)
            (let loop ((lst lst) (ax #f))
              (if (null? lst)
-                 ax
+                 (and ax
+                      (match-let (((c xr cxr theta yr) ax))
+                        (list c xr cxr theta (or yr ((finterp h w x y) theta)))))
                  (let ((c (car (car lst))))
                    (loop
                     (cdr lst)
@@ -173,7 +177,7 @@
                                (theta (brent evtest 0.0 1.0 float-eps)))
                           (let-values (((xi cxi) (csum x cx (fp* theta h))))
                             (if (or (not ax) (fp< xi (cadr ax)))
-                                (list c xi cxi theta (fi theta))
+                                (list c xi cxi theta #f)
                                 ax))))))))))))
 
   ;;;; ------------------------------------------------------------
