@@ -1,0 +1,46 @@
+(* Trajectory oracle: runs salt's dynamics.sml driver on the vdp, iaf
+   and iafrefr models of salt's mlton-check directory and prints every
+   state.  Build with tests/oracle/regenerate.sh. *)
+$(SML_LIB)/basis/basis.mlb
+$(SML_LIB)/smlnj-lib/Util/smlnj-lib.mlb
+$(SML_LIB)/basis/unsafe.mlb
+
+$(RK_LIB)/rk.mlb
+$(RK_LIB)/crk.mlb
+$(DYNAMICS_LIB)/dynamics.mlb
+$(PRIOQ_LIB)/prioq.mlb
+
+structure Dynamics = FunctionalHybridDynamics
+
+local
+        $(STATE_LIB)/state.sml
+in
+        structure BoolArrayState
+        structure RealArrayState
+end
+
+local
+        $(MODEL_LIB)/model.sig
+        $(MODEL_LIB)/prelude.sml
+in
+        signature MODEL
+        functor ModelPreludeFn
+end
+
+local
+        $(MLTON_CHECK)/vdp.sml
+in
+        structure VdpModel = Model
+end
+local
+        $(MLTON_CHECK)/iaf.sml
+in
+        structure IafModel = Model
+end
+local
+        $(MLTON_CHECK)/iafrefr.sml
+in
+        structure IafrefrModel = Model
+end
+
+dynamics-traj.sml

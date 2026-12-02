@@ -1,0 +1,275 @@
+;;;; tests/hybrid.scm
+;;;;
+;;;; Tests for the phase-cycle hybrid driver (ode-hybrid compiled from
+;;;; ode-step-scheduler): trajectories of salt's SML runtime reproduced
+;;;; bit for bit, and event times against closed-form solutions.
+;;;; Included from run.scm after explicit-solver.scm (for bits->flonum).
+
+;;;; Models, written with the same operation order as the SML generated
+;;;; by salt for its vdp, iaf and iafrefr examples.
+
+(define vdp-model
+  (make-hybrid-model
+   n: 2
+   rhs!: (lambda (t y d r ydot)
+                   (f64vector-set! ydot 1 (f64vector-ref y 0))
+                   (f64vector-set! ydot 0 (fp- (fp* (fp- 1.0 (fpexpt (f64vector-ref y 1) 2.0))
+                                                    (f64vector-ref y 0))
+                                               (f64vector-ref y 1))))))
+
+;; Leaky integrate-and-fire: C v' = -gL (v - vL) + Isyn, reset to vreset
+;; when v reaches theta.
+(define iaf-Isyn 20.0) (define iaf-gL 0.2) (define iaf-vL -70.0) (define iaf-C 1.0)
+(define iaf-theta 25.0) (define iaf-vreset -65.0) (define iaf-trefr 5.0)
+
+(define (iaf-dv v)
+  (fp/ (fp+ (fp* (fpneg iaf-gL) (fp- v iaf-vL)) iaf-Isyn) iaf-C))
+
+(define (iaf-pos t y e d r yout)
+  (f64vector-set! yout 0 (if (signal-gte (f64vector-ref e 0) 0.0) iaf-vreset (f64vector-ref y 0)))
+  yout)
+
+(define (copy-neg t y e d r yout)
+  (f64vector-set! yout 0 (f64vector-ref y 0))
+  yout)
+
+(define iaf-model
+  (make-hybrid-model
+   n: 1 nev: 1
+   rhs!: (lambda (t y d r ydot) (f64vector-set! ydot 0 (iaf-dv (f64vector-ref y 0))))
+   cond!: (lambda (t y e d r eout) (f64vector-set! eout 0 (fp- (f64vector-ref y 0) iaf-theta)) eout)
+   pos!: iaf-pos neg!: copy-neg))
+
+;; The same neuron with a refractory regime of length trefr after each
+;; spike, during which v is held.
+(define iafrefr-model
+  (make-hybrid-model
+   n: 1 nev: 2
+   rhs!: (lambda (t y d r ydot)
+           (f64vector-set! ydot 0 (cond ((vector-ref r 1) 0.0)
+                                        ((vector-ref r 0) (iaf-dv (f64vector-ref y 0)))
+                                        (else 0.0))))
+   cond!: (lambda (t y e d r eout)
+            (f64vector-set! eout 1 (if (vector-ref r 1) (fp- t (f64vector-ref d 0)) -1.0))
+            (f64vector-set! eout 0 (if (vector-ref r 0) (fp- (f64vector-ref y 0) iaf-theta) -1.0))
+            eout)
+   pos!: iaf-pos neg!: copy-neg
+   dsc: (lambda (t y e d)
+          (f64vector (if (signal-gte (f64vector-ref e 0) 0.0) (fp+ t iaf-trefr) (f64vector-ref d 0))))
+   regime: (lambda (e r)
+             (let ((c0 (signal-gte (f64vector-ref e 0) 0.0))
+                   (c1 (signal-gte (f64vector-ref e 1) 0.0)))
+               (vector (cond (c0 #f) (c1 #t) (else (vector-ref r 0)))
+                       (cond (c0 #t) (c1 #f) (else (vector-ref r 1))))))))
+
+;; A state in the oracle's line format: (tag i (hs ...) x (y ...) (e ...) (d ...) (r ...)).
+(define (state->line sch st)
+  (define (ref f) (and (memq f (hybrid-state-fields sch)) (hybrid-state-ref sch st f)))
+  (define (reals v) (if v (f64vector->list v) '()))
+  (let ((rt (ref 'root)))
+    (append
+     (if rt
+         (cases hybrid-root rt
+           (RootBefore () (list 'before -1 '()))
+           (RootStep (hs) (list 'step -1 hs))
+           (RootFound (i hs) (list 'found i hs))
+           (RootAfter (i hs) (list 'after i hs)))
+         (list 'cont -1 '()))
+     (list (ref 'x) (reals (ref 'y)) (reals (ref 'e)) (reals (ref 'd))
+           (if (ref 'r) (vector->list (ref 'r)) '())))))
+
+(define (oracle-line->values entry)
+  ;; entry: (model k tag i (hs ...) x (y ...) (e ...) (d ...) (r ...))
+  (match entry
+    ((model k tag i hs x y e d r)
+     (list tag i (map bits->flonum hs) (bits->flonum x)
+           (map bits->flonum y) (map bits->flonum e) (map bits->flonum d) r))))
+
+(test-group "phase-cycle driver reproduces dynamics.sml bit for bit"
+  (let ((oracle (read-all (data-file "dynamics-traj.scm"))))
+    (for-each
+     (lambda (name m y0 e0 d0 r0)
+       (let-values (((step sch) (make-hybrid-integral m tab: dopri5)))
+         (let* ((lines (filter (lambda (l) (eq? (car l) name)) oracle))
+                (st0 (make-hybrid-state m sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0)))
+           (let loop ((lines lines) (st st0) (k 0) (first-bad #f) (nbad 0))
+             (if (null? lines)
+                 (begin
+                   (test (format "~a: ~a states, first mismatch at ~a" name k first-bad) 0 nbad)
+                   (test-assert (format "~a: oracle not empty" name) (> k 1000)))
+                 (let* ((expected (oracle-line->values (car lines)))
+                        (ours (state->line sch st))
+                        (ok (equal? expected ours)))
+                   (unless (or ok first-bad)
+                     (print "  oracle: " expected)
+                     (print "  ours:   " ours))
+                   (loop (cdr lines) (step st) (+ k 1)
+                         (or first-bad (and (not ok) k))
+                         (if ok nbad (+ nbad 1)))))))))
+     '(vdp iaf iafrefr)
+     (list vdp-model iaf-model iafrefr-model)
+     (list (f64vector -0.25 1.0) (f64vector -65.0) (f64vector -65.0))
+     (list #f (f64vector -inf.0) (f64vector -inf.0 -inf.0))
+     (list #f #f (f64vector 0.0))
+     (list #f #f (vector #t #f)))))
+
+;;;; Closed-form event times
+
+;; Steps st until the root is RootFound; returns (x . i) or #f after
+;; max-steps steps.
+(define (run-until-found step sch st max-steps)
+  (let loop ((st st) (n max-steps))
+    (let ((rt (hybrid-state-ref sch st 'root)))
+      (cases hybrid-root rt
+        (RootFound (i hs) (cons (hybrid-state-ref sch st 'x) i))
+        (else (and (> n 0) (loop (step st) (- n 1))))))))
+
+(test-group "closed-form event times, exact linear drift"
+  ;; x' = a integrated exactly, so event times are limited only by the
+  ;; crossing location.  The step size stays at h0 = maxstep = 0.5.
+  (import yasos)
+  (define h0 0.5)
+  (define (tol t) (* 16.0 float-eps (max (abs t) 1.0)))
+  (define (linear-stepper a)
+    (object
+     ((stepper-step! self f t y h ynew err)
+      (f64vector-set! ynew 0 (fp+ (f64vector-ref y 0) (fp* a h)))
+      (f64vector-set! err 0 0.0)
+      0)
+     ((stepper-salt-error! self err abstol reltol) err)
+     ((stepper-dense! self f theta t0 h y0 y1 out)
+      (f64vector-set! out 0 (fp+ (f64vector-ref y0 0) (fp* (fp* a theta) h)))
+      0)))
+  (define (identity-pos t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)
+  ;; conds: list of procedures of time giving the threshold values
+  (define (linear-model conds regime?)
+    (make-hybrid-model
+     n: 1 nev: (length conds)
+     rhs!: (lambda (t y d r ydot) (f64vector-set! ydot 0 1.0))
+     cond!: (lambda (t y e d r eout)
+              (let loop ((cs conds) (i 0))
+                (unless (null? cs)
+                  (f64vector-set! eout i ((car cs) t))
+                  (loop (cdr cs) (+ i 1))))
+              eout)
+     pos!: identity-pos
+     regime: (and regime? (lambda (e r) r))))
+  (define (run conds max-steps #!key (regime? #f) (a 1.0) (x0 0.0))
+    (let* ((m (linear-model conds regime?))
+           (eng (make-salt-engine m #f stepper: (linear-stepper a))))
+      (let-values (((step sch) (make-hybrid-integral m engine: eng)))
+        (run-until-found
+         step sch
+         (make-hybrid-state m sch x0 (f64vector x0) h0
+                            e0: (list->f64vector (map (lambda (c) (c x0)) conds))
+                            d0: (and regime? (f64vector)) r0: (and regime? (vector)))
+         max-steps))))
+  (define (crossing c) (lambda (t) (fp- t c)))
+  (define (check label c #!key (regime? #f))
+    (let ((res (run (list (crossing c)) 10 regime?: regime?)))
+      (test-assert (format "~a: t* = ~a, detected ~a" label c res)
+                   (and res (= (cdr res) 0) (<= (abs (- (car res) c)) (tol c))))))
+
+  (for-each
+   (lambda (regime?)
+     (let ((shape (if regime? "REGIME" "EVENT")))
+       (check (string-append shape " ordinary crossing") (* 0.5 h0) regime?: regime?)
+       (check (string-append shape " Near (theta=0)") 0.0 regime?: regime?)
+       (check (string-append shape " Far (theta=1)") h0 regime?: regime?)
+       (for-each (lambda (theta)
+                   (check (format "~a Mid (theta=~a)" shape theta) (* h0 theta) regime?: regime?))
+                 (if regime?
+                     '(0.0001 0.001 0.01 0.5 0.99 0.999 0.9999)
+                     '(0.0001 0.001 0.01 0.1 0.25 0.5 0.75 0.9 0.99 0.999 0.9999)))))
+   '(#f #t))
+
+  (test-assert "EVENT no crossing when the threshold lies behind"
+               (not (run (list (crossing -100.0)) 200)))
+  (let ((t0 (* 0.25 h0)))
+    (test-assert "EVENT tangential condition (touches zero, no crossing) never fires"
+                 (not (run (list (lambda (t) (fp* (fp- t t0) (fp- t t0)))) 20))))
+
+  ;; Two thresholds k float-eps apart: the earlier wins (a tie goes to the
+  ;; higher index), and the result is the same on every run.
+  (let ((cmid (* 0.5 h0)))
+    (for-each
+     (lambda (k)
+       (let* ((conds (list (crossing cmid) (crossing (+ cmid (* k float-eps)))))
+              (r1 (run conds 10)) (r2 (run conds 10)))
+         (test-assert (format "near-simultaneous k=~a deterministic" k) (equal? r1 r2))
+         (test (format "near-simultaneous k=~a winner" k) (if (= k 0) 1 0) (and r1 (cdr r1)))))
+     '(0 1 10 1000))
+    (test "near-simultaneous: winner tracks time, not index" 1
+          (cdr (run (list (crossing (+ cmid float-eps)) (crossing cmid)) 10)))))
+
+(test-group "closed-form event times, DOPRI5"
+  ;; Collects the times of RootFound states up to tmax.
+  (define (event-times m tmax #!key (y0 #f) (e0 #f) (d0 #f) (r0 #f) (abstol 1e-10) (reltol 1e-10)
+                       (maxstep 0.5))
+    (let ((eng (make-salt-engine m dopri5 abstol: abstol reltol: reltol maxstep: maxstep)))
+      (let-values (((step sch) (make-hybrid-integral m engine: eng)))
+        (let ((times '()))
+          (hybrid-run step sch (make-hybrid-state m sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0) tmax
+                      on-state: (lambda (st)
+                                  (cases hybrid-root (hybrid-state-ref sch st 'root)
+                                    (RootFound (i hs) (set! times (cons (hybrid-state-ref sch st 'x) times)))
+                                    (else #f))))
+          (reverse times)))))
+  (define (max-error ts expected)
+    (fold (lambda (t e acc) (max acc (abs (- t e)))) 0.0 ts expected))
+
+  ;; iaf: v(t) = v_inf + (vreset - v_inf) exp(-t/tau), v_inf = vL + Isyn/gL,
+  ;; tau = C/gL; period T = tau ln((vreset - v_inf)/(theta - v_inf)).
+  (let* ((vinf (+ iaf-vL (/ iaf-Isyn iaf-gL))) (tau (/ iaf-C iaf-gL))
+         (T (* tau (log (/ (- iaf-vreset vinf) (- iaf-theta vinf)))))
+         (ts (event-times iaf-model 150.0 y0: (f64vector iaf-vreset) e0: (f64vector -inf.0)))
+         (expected (map (lambda (k) (* (+ k 1) T)) (iota (length ts)))))
+    (test "iaf: spikes in 150 time units" (inexact->exact (floor (/ 150.0 T))) (length ts))
+    (test-assert (format "iaf: spike times k T, T = ~a, max error ~a" T (max-error ts expected))
+                 (< (max-error ts expected) 1e-7))
+    ;; iafrefr: v is held for trefr after each spike, so spike k is at
+    ;; k T + (k - 1) trefr.
+    (let* ((ts (event-times iafrefr-model 150.0 y0: (f64vector iaf-vreset)
+                            e0: (f64vector -inf.0 -inf.0) d0: (f64vector 0.0) r0: (vector #t #f)))
+           (spikes (filter (lambda (t) #t) ts))
+           ;; RootFound states alternate: spike (index 0), end of refractory (index 1)
+           (expected (append-map (lambda (k) (list (+ (* (+ k 1) T) (* k iaf-trefr))
+                                                   (* (+ k 1) (+ T iaf-trefr))))
+                                 (iota (quotient (+ (length ts) 1) 2)))))
+      (test-assert (format "iafrefr: spike and release times, max error ~a over ~a events"
+                           (max-error spikes expected) (length spikes))
+                   (and (> (length spikes) 10) (< (max-error spikes expected) 1e-7)))))
+
+  ;; Bouncing ball: h'' = -g, bounce when h falls through 0 with
+  ;; restitution k.  Impact at t1 = sqrt(2 h0/g) with speed v1 = g t1;
+  ;; then intervals 2 k^j v1 / g.
+  ;;
+  ;; After a bounce the threshold -h is exactly zero, and a rise from zero
+  ;; to positive within one step counts as a crossing at the step's start.
+  ;; A step that holds a whole flight (up and down again) therefore
+  ;; reports a spurious bounce at once; maxstep is kept below the
+  ;; shortest flight checked here.
+  (let* ((g 9.8) (k 0.8) (h0 1.0)
+         (ball (make-hybrid-model
+                n: 2 nev: 1
+                rhs!: (lambda (t y d r ydot)
+                        (f64vector-set! ydot 0 (f64vector-ref y 1))
+                        (f64vector-set! ydot 1 (- g)))
+                cond!: (lambda (t y e d r eout) (f64vector-set! eout 0 (fpneg (f64vector-ref y 0))) eout)
+                pos!: (lambda (t y e d r yout)
+                        (f64vector-set! yout 0 (f64vector-ref y 0))
+                        (f64vector-set! yout 1 (fp* (- k) (f64vector-ref y 1)))
+                        yout)))
+         (ts (event-times ball 2.9 y0: (f64vector h0 0.0) e0: (f64vector -1.0) maxstep: 0.05))
+         (t1 (sqrt (/ (* 2.0 h0) g))) (v1 (* g t1))
+         (expected (let loop ((j 0) (t t1) (acc '()))
+                     (if (> t 2.9) (reverse acc)
+                         (loop (+ j 1) (+ t (/ (* 2.0 (expt k (+ j 1)) v1) g)) (cons t acc))))))
+    (test "bouncing ball: bounces before t = 2.9" (length expected) (length ts))
+    (test-assert (format "bouncing ball: bounce times, max error ~a" (max-error ts expected))
+                 (< (max-error ts expected) 1e-9))
+    ;; With the default maxstep 0.5, the flight after the fifth bounce
+    ;; (0.30) fits in one step and a spurious bounce follows at once.
+    (let ((ts (event-times ball 2.9 y0: (f64vector h0 0.0) e0: (f64vector -1.0))))
+      (test-assert "bouncing ball, maxstep 0.5: spurious repeated bounce after the fifth"
+                   (and (> (length ts) 5) (< (abs (- (list-ref ts 5) (list-ref ts 4))) 1e-12))))))

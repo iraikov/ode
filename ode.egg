@@ -1,6 +1,6 @@
 ;;;; -*- Hen -*-
 
-((synopsis "Denotational ODE and hybrid ODE solvers from declarative Butcher tableaus.")
+((synopsis "ODE and hybrid ODE solvers from declarative specifications.")
  (license "GPL-3")
  (category math)
  (author "Ivan Raikov")
@@ -30,7 +30,17 @@
              (source "control.scm")
              (component-dependencies ode-vspace)
              (csc-options "-O3" "-d1"))
+  (extension ode-step-scheduler
+             (source "step-scheduler.scm")
+             (csc-options "-O2" "-d1"))
+  (extension ode-events
+             (source "events.scm")
+             (csc-options "-O3" "-d1"))
   (extension ode-solver
              (source "solver.scm")
-             (component-dependencies ode-vspace ode-tableau ode-erk ode-control)
+             (component-dependencies ode-vspace ode-tableau ode-erk ode-control ode-events)
+             (csc-options "-O3" "-d1"))
+  (extension ode-hybrid
+             (source "hybrid.scm")
+             (component-dependencies ode-vspace ode-tableau ode-erk ode-events ode-step-scheduler ode-solver)
              (csc-options "-O3" "-d1"))))

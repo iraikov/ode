@@ -6,7 +6,8 @@
 (import (scheme base) (scheme inexact) (scheme read) (scheme file)
         (chicken base) (chicken condition) (chicken format) (only (chicken sort) sort)
         srfi-1 srfi-4 test
-        ode-coeff ode-tableau ode-tableau-catalog)
+        ode-coeff ode-tableau ode-tableau-catalog ode-events
+        datatype matchable ode-step-scheduler ode-hybrid)
 
 ;; Path to a file in tests/data, whether run from tests/ (as
 ;; chicken-install does) or from the project directory.
@@ -242,6 +243,10 @@
 
 (include "explicit-solver.scm")
 (include "solver-step-edges.scm")
+(include "events.scm")
+(include "step-scheduler.scm")
+(include "hybrid.scm")
+(include "solver-events.scm")
 
 (test-end "ode")
 (test-exit)

@@ -58,19 +58,35 @@
 ;;;; Dense output is available on the last accepted step [t0, t1] only,
 ;;;; widened by a few units of rounding so that the left limit at a jump
 ;;;; (just below the jump time) and y at t (just above it) can be read.
+;;;;
+;;;; Events.  solver-set-events! registers condition functions g(t, y)
+;;;; (with a direction and kind per condition, see make-event-locator in
+;;;; ode-events).  After every step the conditions are compared at both
+;;;; ends of the part of the step not yet searched; a change is located on
+;;;; the dense output, and solver-advance! returns at the event time with
+;;;; y interpolated there, while the solver's own state stays at the end
+;;;; of the step, as in CVODE.  solver-root-info then gives, per
+;;;; condition, +1 (rise), -1 (fall) or 0; it is #f after a return that
+;;;; was not an event.  A further call continues the search from the event
+;;;; time.  At the start of a search from an event, or after init or
+;;;; reinit, every condition is judged by its value a few rounding units
+;;;; later (and elsewhere a condition that is exactly zero), so that a
+;;;; condition left near zero by a reset neither fires again at once nor
+;;;; misses a change of sign within the next step.  A change within those
+;;;; few rounding units after an event is not reported separately.
 
 (module ode-solver
 
   (ode-solver? solver-init! solver-advance! solver-interpolate! solver-reinit!
    solver-set-stop-time! solver-set-tolerances! solver-add-jump-times!
    solver-add-step-times! solver-statistics solver-t solver-y solver-h
-   solver-last-step-bounds solver-stepper
+   solver-last-step-bounds solver-stepper solver-set-events! solver-root-info
    make-ode-solver)
 
   (import (scheme base) (chicken base) (chicken flonum) (chicken fixnum)
           (only (chicken sort) sort merge)
           srfi-1 srfi-4 yasos mathh
-          ode-vspace ode-tableau ode-erk ode-control)
+          ode-vspace ode-tableau ode-erk ode-control ode-events)
 
   (define-predicate ode-solver?)
   (define-operation (solver-init! s t0 y0))
@@ -89,6 +105,18 @@
   ;; (values t0 t1) of the last accepted step.
   (define-operation (solver-last-step-bounds s))
   (define-operation (solver-stepper s))
+  (define-operation (solver-set-events-proc! s nev g! loc))
+  (define-operation (solver-root-info s))
+
+  ;; Registers nev event conditions: (g! t y gout) writes their values
+  ;; into the f64vector gout.  directions, kinds and root-finder are as in
+  ;; make-event-locator; tol is the time tolerance of event location
+  ;; relative to max(1, |t|).
+  (define (solver-set-events! s nev g! #!key (directions #f) (kinds #f)
+                              (root-finder illinois))
+    (solver-set-events-proc! s nev g!
+                             (make-event-locator nev directions: directions kinds: kinds
+                                                 root-finder: root-finder)))
 
   (define (solver-advance! s tout yout #!optional (mode 'normal))
     (solver-advance-mode! s tout yout mode))
@@ -134,7 +162,11 @@
            (initialized #f) (have-step #f)
            (tstop +inf.0)
            (jumps '()) (steps '())        ; sorted lists of pending times
-           (nsteps 0) (nreject 0) (nfe 0) (nhmin 0))
+           (nsteps 0) (nreject 0) (nfe 0) (nhmin 0)
+           ;; events: conditions, locator, and the part [tlo, tend] of
+           ;; the last step not yet searched, with g at tlo
+           (nev 0) (g! #f) (loc #f) (tlo 0.0) (glo #f) (g1 #f) (gtmp #f) (ytmp (vspace-new vs))
+           (root-info #f) (pending #f) (ngev 0) (fresh #f))
 
       (unless (or fixed-step (stepper-embedded-order st))
         (error 'make-ode-solver
@@ -216,7 +248,85 @@
         (when (eq? landed 'jump)
           (set! t (next-float (next-float t)))
           (set! jumps (drop-before jumps (prev-float t)))
-          (set! steps (drop-before steps (prev-float t)))))
+          (set! steps (drop-before steps (prev-float t)))
+          (reset-events!)))
+
+      (define (eval-g! tq yq out)
+        (set! ngev (fx+ ngev 1))
+        (g! tq yq out)
+        out)
+
+      ;; Start the event search at the current (t, y).
+      (define (reset-events!)
+        (when g!
+          (set! tlo t)
+          (set! fresh #t)
+          (eval-g! t y glo)))
+
+      ;; Condition values at tq within the last step (into gtmp).
+      (define (g-at tq)
+        (if (fp>= tq tend)
+            (eval-g! tend y gtmp)
+            (begin
+              (set! nfe (fx+ nfe (stepper-dense! st rhs! (fp/ (fp- tq tprev) (fp- tend tprev))
+                                                 tprev (fp- tend tprev) yprev y ytmp)))
+              (eval-g! tq ytmp gtmp))))
+
+      ;; Searches [tlo, tend] for events.  An event at tr <= tmax is
+      ;; consumed: the search resumes from tr, root-info is set and tr
+      ;; returned.  Otherwise returns #f; an event beyond tmax is left to
+      ;; be found again by a later call.
+      (define (root-check! tmax)
+        (and g! have-step (fp< tlo tend)
+             ;; look-ahead and root tolerance follow the size of t near
+             ;; the event, not the step length or step end
+             (let* ((scale (fpmax 1.0 (fpabs tlo)))
+                    (delta (fp* 100.0 (fp* flonum-epsilon scale)))
+                    (a (make-vector nev tlo))
+                    (gl (make-f64vector nev 0.0)))
+               (eval-g! tend y g1)
+               ;; Left values.  At the start of a search from an event or
+               ;; a restart every value, and otherwise a zero value, is
+               ;; replaced by the value just after tlo.
+               (do ((i 0 (fx+ i 1))) ((fx= i nev))
+                 (f64vector-set! gl i (f64vector-ref glo i)))
+               (when (or fresh
+                         (let loop ((i 0)) (and (fx< i nev) (or (fp= (f64vector-ref gl i) 0.0) (loop (fx+ i 1))))))
+                 (let ((tq (fpmin (fp+ tlo delta) tend)))
+                   (g-at tq)
+                   (do ((i 0 (fx+ i 1))) ((fx= i nev))
+                     (when (or fresh (fp= (f64vector-ref gl i) 0.0))
+                       (f64vector-set! gl i (f64vector-ref gtmp i))
+                       (vector-set! a i tq)))))
+               (set! fresh #f)
+               (let ((cands (filter (lambda (c) (fp< (vector-ref a (car c)) tend))
+                                    (locator-scan loc gl g1))))
+                 (if (null? cands)
+                     (begin
+                       (set! tlo tend)
+                       (do ((i 0 (fx+ i 1))) ((fx= i nev)) (f64vector-set! glo i (f64vector-ref g1 i)))
+                       #f)
+                     (let-values (((tr roots)
+                                   (locator-refine loc cands a tend g-at (fp* 1e-13 scale))))
+                       (and (fp<= tr tmax)
+                            (begin
+                              (set! tlo tr)
+                              (g-at tr)
+                              (do ((i 0 (fx+ i 1))) ((fx= i nev)) (f64vector-set! glo i (f64vector-ref gtmp i)))
+                              (set! fresh #t)
+                              (set! root-info (make-vector nev 0))
+                              (for-each (lambda (c)
+                                          (vector-set! root-info (car c) (cdr c))
+                                          (f64vector-set! glo (car c) 0.0))
+                                        roots)
+                              tr))))))))
+
+      ;; y at an event time tr within the last step, into out.
+      (define (output-at! tr out)
+        (if (fp>= tr tend)
+            (vspace-copy! vs out y)
+            (set! nfe (fx+ nfe (stepper-dense! st rhs! (fp/ (fp- tr tprev) (fp- tend tprev))
+                                               tprev (fp- tend tprev) yprev y out)))))
 
       (object
        ((ode-solver? self) #t)
@@ -225,6 +335,12 @@
        ((solver-y self) y)
        ((solver-h self) h)
        ((solver-last-step-bounds self) (values tprev tend))
+       ((solver-root-info self) root-info)
+       ((solver-set-events-proc! self n gproc l)
+        (set! nev n) (set! g! gproc) (set! loc l)
+        (set! glo (make-f64vector n 0.0)) (set! g1 (make-f64vector n 0.0))
+        (set! gtmp (make-f64vector n 0.0))
+        (when initialized (reset-events!)))
 
        ((solver-init! self t0 y0)
         (set! t (inexact t0))
@@ -235,7 +351,8 @@
         (set! steps (drop-before steps t))
         (set! nsteps 0) (set! nreject 0) (set! nfe 0) (set! nhmin 0)
         (set! h (start-step-size))
-        (set! have-step #f)
+        (set! have-step #f) (set! pending #f) (set! root-info #f) (set! ngev 0)
+        (reset-events!)
         (set! initialized #t))
 
        ((solver-reinit! self t1 y1)
@@ -245,7 +362,8 @@
         (controller-reset! ctl)
         (set! jumps (drop-before jumps t))
         (set! steps (drop-before steps t))
-        (set! have-step #f))
+        (set! have-step #f) (set! pending #f) (set! root-info #f)
+        (reset-events!))
 
        ((solver-set-stop-time! self ts) (set! tstop (inexact ts)))
        ((solver-set-tolerances! self r a) (set! rtol r) (set! atol a))
@@ -258,7 +376,7 @@
 
        ((solver-statistics self)
         `((steps . ,nsteps) (rejected . ,nreject) (rhs-evaluations . ,nfe)
-          (hmin-accepts . ,nhmin)))
+          (hmin-accepts . ,nhmin) (event-evaluations . ,ngev)))
 
        ((solver-interpolate! self tq out)
         (unless have-step (error 'solver-interpolate! "no step taken yet"))
@@ -275,35 +393,43 @@
 
        ((solver-advance-mode! self tout yout mode)
         (unless initialized (error 'solver-advance! "solver not initialized"))
+        (set! root-info #f)
         (let ((tout (inexact tout)))
           (case mode
             ((one-step)
-             ;; at the stop time there is nothing left to step over
-             (when (fp< t tstop) (cross-jump! (one-step! #f)))
-             (vspace-copy! vs yout y)
-             t)
+             (cond ((root-check! +inf.0) => (lambda (tr) (output-at! tr yout) tr))
+                   (else
+                    (cross-jump! pending) (set! pending #f)
+                    ;; at the stop time there is nothing left to step over
+                    (when (fp< t tstop) (set! pending (one-step! #f)))
+                    (cond ((root-check! +inf.0) => (lambda (tr) (output-at! tr yout) tr))
+                          (else (cross-jump! pending) (set! pending #f)
+                                (vspace-copy! vs yout y)
+                                t)))))
             ((normal)
              (when (fp> tout tstop)
                (error 'solver-advance! "tout is beyond the stop time" tout tstop))
              (let loop ((k 0))
                (cond
+                ((root-check! tout) => (lambda (tr) (output-at! tr yout) tr))
+                ;; The step ended just below a jump; once crossed, the
+                ;; dense output of this step is lost, so read tout first
+                ;; if it lies within the step or in the gap at the jump.
+                ((and (eq? pending 'jump) (fp<= tout (next-float (next-float t))))
+                 (if (fp< tout t)
+                     (solver-interpolate! self tout yout)
+                     (vspace-copy! vs yout y))
+                 (cross-jump! pending) (set! pending #f)
+                 tout)
                 ((fp>= t tout)
                  (if (fp= t tout) (vspace-copy! vs yout y) (solver-interpolate! self tout yout))
                  tout)
                 ((fx>= k max-steps) (error 'solver-advance! "max-steps reached" t))
                 (else
+                 (cross-jump! pending) (set! pending #f)
                  ;; never cross tout by more than the dense output can reach
-                 (let ((landed (one-step! (and exact-tout tout))))
-                   ;; The step ended just below a jump; once crossed, the
-                   ;; dense output of this step is lost, so read tout first
-                   ;; if it lies within the step or in the gap at the jump.
-                   (cond ((and (eq? landed 'jump) (fp<= tout (next-float (next-float t))))
-                          (if (fp< tout t)
-                              (solver-interpolate! self tout yout)
-                              (vspace-copy! vs yout y))
-                          (cross-jump! landed)
-                          tout)
-                         (else (cross-jump! landed) (loop (fx+ k 1)))))))))
+                 (set! pending (one-step! (and exact-tout tout)))
+                 (loop (fx+ k 1))))))
             (else (error 'solver-advance! "unknown mode" mode))))))))
 
 ) ; end module ode-solver
