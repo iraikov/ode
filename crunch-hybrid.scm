@@ -37,7 +37,6 @@
 (module ode-crunch-hybrid
 
   (crunch-hybrid-runtime crunch-hybrid-stack-capacity
-   crunch-tag-none crunch-tag-near crunch-tag-mid crunch-tag-far
    step-scheduler->crunch
    make-crunch-hybrid-context crunch-hybrid-context? crunch-hybrid-context-reset!
    crunch-hybrid-run! crunch-hybrid-record crunch-hybrid-context-x
@@ -47,10 +46,6 @@
           ode-crunch ode-step-scheduler)
 
   (define crunch-hybrid-stack-capacity 100)
-  (define crunch-tag-none 0)
-  (define crunch-tag-near 1)
-  (define crunch-tag-mid 2)
-  (define crunch-tag-far 3)
 
   (define float-eps 1e-15)
 

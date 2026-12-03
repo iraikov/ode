@@ -5,7 +5,7 @@
  (category math)
  (author "Ivan Raikov")
  (version "0.1")
- (dependencies srfi-1 srfi-4 srfi-69 datatype matchable yasos mathh crunch)
+ (dependencies srfi-1 srfi-4 srfi-69 datatype matchable yasos mathh (crunch "0.9996"))
  (test-dependencies test)
  (components
   (extension ode-coeff
