@@ -44,6 +44,10 @@
              (source "stepper-codegen.scm")
              (component-dependencies ode-tableau ode-vspace ode-erk ode-crunch)
              (csc-options "-O2" "-d1"))
+  (extension ode-crunch-hybrid
+             (source "crunch-hybrid.scm")
+             (component-dependencies ode-crunch)
+             (csc-options "-O2" "-d1"))
   (extension ode-solver
              (source "solver.scm")
              (component-dependencies ode-vspace ode-tableau ode-erk ode-control ode-events)

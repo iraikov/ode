@@ -8,7 +8,7 @@
         srfi-1 srfi-4 test
         ode-coeff ode-tableau ode-tableau-catalog ode-events
         datatype matchable ode-step-scheduler ode-hybrid
-        (scheme cxr) (chicken file) ode-crunch ode-codegen)
+        (scheme cxr) (chicken file) ode-crunch ode-codegen ode-crunch-hybrid)
 
 ;; Path to a file in tests/data, whether run from tests/ (as
 ;; chicken-install does) or from the project directory.
@@ -249,6 +249,7 @@
 (include "hybrid.scm")
 (include "solver-events.scm")
 (include "stepper-codegen.scm")
+(include "crunch-hybrid.scm")
 
 (test-end "ode")
 (test-exit)
