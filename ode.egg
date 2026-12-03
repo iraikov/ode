@@ -5,7 +5,7 @@
  (category math)
  (author "Ivan Raikov")
  (version "0.1")
- (dependencies srfi-1 srfi-4 srfi-69 datatype matchable yasos mathh)
+ (dependencies srfi-1 srfi-4 srfi-69 datatype matchable yasos mathh crunch)
  (test-dependencies test)
  (components
   (extension ode-coeff
@@ -36,6 +36,14 @@
   (extension ode-events
              (source "events.scm")
              (csc-options "-O3" "-d1"))
+  (extension ode-crunch
+             (source "crunch-module.scm")
+             (source-dependencies "crunch-numvector-fix.scm")
+             (csc-options "-O2" "-d1"))
+  (extension ode-codegen
+             (source "stepper-codegen.scm")
+             (component-dependencies ode-tableau ode-vspace ode-erk ode-crunch)
+             (csc-options "-O2" "-d1"))
   (extension ode-solver
              (source "solver.scm")
              (component-dependencies ode-vspace ode-tableau ode-erk ode-control ode-events)

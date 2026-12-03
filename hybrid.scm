@@ -352,11 +352,16 @@
   ;;   stepper        a stepper (ode-erk protocol: stepper-step!,
   ;;                  stepper-salt-error!, stepper-dense!) to use in
   ;;                  place of the rcl kernel for tab; tab may then be #f.
+  ;;   set-context!   #f, or a procedure called with the current discrete
+  ;;                  state and regime flags before every adaptive step,
+  ;;                  for a stepper that evaluates the right-hand side
+  ;;                  itself rather than through the rhs! it is given.
   ;;
   ;; Interpolated states share one buffer, and the response to a
   ;; located crossing is copied into the buffer the last step wrote, as
   ;; in that runtime.
-  (define (make-salt-engine m tab #!key (abstol 1e-6) (reltol 1e-3) (maxstep 0.5) (maxiter 100) (stepper #f))
+  (define (make-salt-engine m tab #!key (abstol 1e-6) (reltol 1e-3) (maxstep 0.5) (maxiter 100) (stepper #f)
+                            (set-context! #f))
     (let* ((n (hybrid-model-n m))
            (st (or stepper (make-rcl-stepper tab n)))
            (err (make-f64vector n 0.0))
@@ -377,6 +382,7 @@
       ;; Adaptive step from (x, y) trying h first; writes into yout.
       (define (adapt-step d r h x y yout cst)
         (set! cur-d d) (set! cur-r r)
+        (when set-context! (set-context! d r))
         (let loop ((iter 0) (h h) (cst cst))
           (unless (fx< iter maxiter)
             (error 'adapt-step! "convergence error in adaptive stepper" x h))
