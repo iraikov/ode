@@ -5,7 +5,7 @@
 ;;;; regime flags that change at those jumps.
 ;;;;
 ;;;; A model is described by make-hybrid-model.  The phase-cycle driver
-;;;; executes a step scheduler (ode-step-scheduler): scheduler->procedure
+;;;; executes a step scheduler (ode-step-scheduler): step-scheduler->procedure
 ;;;; compiles a scheduler and a table of primitives into a procedure that
 ;;;; maps one hybrid state to the next.  make-salt-engine supplies the
 ;;;; primitives of salt's SML runtime (adaptive explicit Runge-Kutta
@@ -33,13 +33,13 @@
 
   (make-hybrid-model hybrid-model? hybrid-model-n hybrid-model-nev
    hybrid-model-rhs! hybrid-model-cond! hybrid-model-pos! hybrid-model-neg!
-   hybrid-model-dsc hybrid-model-regime hybrid-model-scheduler
+   hybrid-model-dsc hybrid-model-regime hybrid-model-step-scheduler
    hybrid-root hybrid-root? RootBefore RootStep RootFound RootAfter
    hybrid-root-tag
    make-controller-state controller-state? controller-state-accepted?
    controller-state-h controller-state-cst controller-state-r controller-state-tevent
    salt-controller salt-error-norm salt-controller-update-event subtract-h
-   scheduler->procedure
+   step-scheduler->procedure
    make-salt-engine engine-prims engine-stepper
    make-hybrid-state hybrid-state-ref hybrid-state-fields
    make-hybrid-integral hybrid-run hybrid-solve)
@@ -81,7 +81,7 @@
     (%make-hybrid-model n nev rhs! cond! pos! neg! dsc regime))
 
   ;; The step scheduler for a model's shape.
-  (define (hybrid-model-scheduler m)
+  (define (hybrid-model-step-scheduler m)
     (cond ((hybrid-model-regime m) (make-phase-cycle-scheduler has-regime?: #t))
           ((hybrid-model-cond! m) (make-phase-cycle-scheduler has-regime?: #f))
           (else (make-flat-step-scheduler))))
@@ -170,10 +170,10 @@
   ;;;; ------------------------------------------------------------
 
   ;; A state is a vector of field values in the scheduler's field order.
-  (define (hybrid-state-fields sch) (scheduler-fields sch))
+  (define (hybrid-state-fields sch) (step-scheduler-fields sch))
 
   (define (field-index sch name)
-    (or (list-index (lambda (f) (eq? f name)) (scheduler-fields sch))
+    (or (list-index (lambda (f) (eq? f name)) (step-scheduler-fields sch))
         (error 'hybrid-state-ref "no such field" name)))
 
   ;; The value of field name in state st of scheduler sch.
@@ -194,7 +194,7 @@
                    (enext . ,(f64-copy e))
                    (cst . ,(make-controller-state #t (inexact h0) (inexact h0) 0.0 +inf.0))
                    (root . ,(RootBefore)))))
-      (list->vector (map (lambda (f) (cdr (assq f vals))) (scheduler-fields sch)))))
+      (list->vector (map (lambda (f) (cdr (assq f vals))) (step-scheduler-fields sch)))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Compiling a scheduler
@@ -211,13 +211,13 @@
   ;; Variable names are resolved to slots of a frame vector at compile
   ;; time.  The constants none and nil become #f and the empty list;
   ;; float-eps is predefined.
-  (define (scheduler->procedure sch prims)
-    (let* ((fields (scheduler-fields sch))
+  (define (step-scheduler->procedure sch prims)
+    (let* ((fields (step-scheduler-fields sch))
            (nfields (length fields))
            (root-slot (list-index (lambda (f) (eq? f 'root)) fields)))
       (define (prim name)
         (cond ((assq name prims) => cdr)
-              (else (error 'scheduler->procedure "no primitive" name))))
+              (else (error 'step-scheduler->procedure "no primitive" name))))
 
       ;; Compiles one phase body.  slots is a mutable alist name -> index
       ;; shared by the whole body; returns (values proc frame-size).
@@ -233,14 +233,14 @@
             (cond ((assq name slots) => cdr)
                   (else #f)))
           (define (cvalue v)
-            (cases schedule-value v
+            (cases step-schedule-value v
               (SV:C (c) (let ((k (case c ((none) #f) ((nil) '()) (else c))))
                           (lambda (fr) k)))
               (SV:Var (n)
                 (let ((i (slot n)))
                   (cond (i (lambda (fr) (vector-ref fr i)))
                         ((eq? n 'float-eps) (lambda (fr) float-eps))
-                        (else (error 'scheduler->procedure "unbound variable" n)))))
+                        (else (error 'step-scheduler->procedure "unbound variable" n)))))
               (SV:Op (n args)
                 (let ((p (prim n)) (cargs (map cvalue args)))
                   (match cargs
@@ -248,7 +248,7 @@
                     ((a b) (lambda (fr) (p (a fr) (b fr))))
                     (else (lambda (fr) (apply p (map (lambda (c) (c fr)) cargs)))))))))
           (define (croot r)
-            (cases schedule-root r
+            (cases step-schedule-root r
               (S:RootBefore () (let ((v (RootBefore))) (lambda (fr) v)))
               (S:RootStep (hs) (let ((h (cvalue hs))) (lambda (fr) (RootStep (h fr)))))
               (S:RootFound (i hs) (let ((ci (cvalue i)) (h (cvalue hs)))
@@ -256,10 +256,10 @@
               (S:RootAfter (i hs) (let ((ci (cvalue i)) (h (cvalue hs)))
                                     (lambda (fr) (RootAfter (ci fr) (h fr)))))))
           (define (cstmt s)
-            (cases schedule-stmt s
+            (cases step-schedule-stmt s
               (S:Let (bnds rest)
                 (let* ((cbs (map (lambda (b)
-                                   (cases schedule-binding b
+                                   (cases step-schedule-binding b
                                      (SB:Val (n v) (let ((cv (cvalue v))) (cons (slot! n) cv)))))
                                  bnds))
                        (crest (cstmt rest)))
@@ -282,7 +282,7 @@
                   (lambda (fr)
                     (let ((r (vector-ref fr root-slot)))
                       (unless (eq? (hybrid-root-tag r) tag)
-                        (error 'scheduler->procedure "invalid root for phase" tag))
+                        (error 'step-scheduler->procedure "invalid root for phase" tag))
                       (let ((payload (cases hybrid-root r
                                        (RootBefore () '())
                                        (RootStep (hs) (list hs))
@@ -299,13 +299,13 @@
                   (lambda (fr)
                     (let ((tag (vector-ref fr si)))
                       (cond ((assq tag carms) => (lambda (a) ((cdr a) fr)))
-                            (else (error 'scheduler->procedure "no case arm" tag)))))))
+                            (else (error 'step-scheduler->procedure "no case arm" tag)))))))
               (S:Trans (phase falist root)
                 (let ((cfs (map (lambda (f)
                                   (if (eq? f 'root)
                                       (if root (croot root) (lambda (fr) #f))
                                       (cvalue (cdr (or (assq f falist)
-                                                       (error 'scheduler->procedure
+                                                       (error 'step-scheduler->procedure
                                                               "field not set" f phase))))))
                                 fields)))
                   (lambda (fr)
@@ -314,14 +314,14 @@
             (values proc next))))
 
       (define (compile-phase name)
-        (let-values (((proc size) (compile-body (scheduler-phase-body (scheduler-phase sch name)))))
+        (let-values (((proc size) (compile-body (step-scheduler-phase-body (step-scheduler-phase sch name)))))
           (lambda (st)
             (let ((fr (make-vector size #f)))
               (do ((i 0 (fx+ i 1))) ((fx= i nfields))
                 (vector-set! fr i (vector-ref st i)))
               (proc fr)))))
 
-      (case (scheduler-topology sch)
+      (case (step-scheduler-topology sch)
         ((flat-step) (compile-phase 'run))
         ((phase-cycle)
          (let ((before (compile-phase 'before)) (step (compile-phase 'step))
@@ -462,11 +462,11 @@
   ;; The step procedure for model m on engine eng (a salt engine by
   ;; default, built from tab), and its scheduler: (values step sch).
   (define (make-hybrid-integral m #!key (tab #f) (engine #f))
-    (let* ((sch (hybrid-model-scheduler m))
+    (let* ((sch (hybrid-model-step-scheduler m))
            (eng (or engine
                     (if tab (make-salt-engine m tab)
                         (error 'make-hybrid-integral "give tab: or engine:")))))
-      (values (scheduler->procedure sch (engine-prims eng)) sch)))
+      (values (step-scheduler->procedure sch (engine-prims eng)) sch)))
 
   ;; Applies step to st until the time field reaches tmax, or max-steps
   ;; steps were taken; calls (on-state st) after every step.  Returns

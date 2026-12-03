@@ -144,13 +144,13 @@
 (module ode-step-scheduler
 
   (step-scheduler step-scheduler? S:Scheduler
-   schedule-phase schedule-phase? S:Phase
-   schedule-stmt schedule-stmt? S:Let S:Act S:MatchRoot S:If S:Case S:Trans
-   schedule-root schedule-root? S:RootBefore S:RootFound S:RootAfter S:RootStep
-   schedule-value schedule-value? SV:C SV:Var SV:Op
-   schedule-binding schedule-binding? SB:Val
-   scheduler-topology scheduler-has-regime? scheduler-fields scheduler-phases
-   scheduler-init-phase scheduler-phase scheduler-phase-name scheduler-phase-body
+   step-schedule-phase step-schedule-phase? S:Phase
+   step-schedule-stmt step-schedule-stmt? S:Let S:Act S:MatchRoot S:If S:Case S:Trans
+   step-schedule-root step-schedule-root? S:RootBefore S:RootFound S:RootAfter S:RootStep
+   step-schedule-value step-schedule-value? SV:C SV:Var SV:Op
+   step-schedule-binding step-schedule-binding? SB:Val
+   step-scheduler-topology step-scheduler-has-regime? step-scheduler-fields step-scheduler-phases
+   step-scheduler-init-phase step-scheduler-phase step-scheduler-phase-name step-scheduler-phase-body
    make-flat-step-scheduler make-phase-cycle-scheduler)
 
   (import (scheme base) (chicken base) (chicken format) srfi-1 datatype)
@@ -161,27 +161,27 @@
 
   ;; A leaf value: a constant (symbol, number or boolean), a variable
   ;; reference, or a named operation applied to values.
-  (define-datatype schedule-value schedule-value?
+  (define-datatype step-schedule-value step-schedule-value?
     (SV:C   (v (lambda (x) (or (symbol? x) (number? x) (boolean? x)))))
     (SV:Var (name symbol?))
-    (SV:Op  (name symbol?) (args (lambda (x) (every schedule-value? x)))))
+    (SV:Op  (name symbol?) (args (lambda (x) (every step-schedule-value? x)))))
 
-  (set-record-printer! schedule-value
+  (set-record-printer! step-schedule-value
     (lambda (x out)
       (fprintf out "~A"
-               (cases schedule-value x
+               (cases step-schedule-value x
                  (SV:C (v) (sprintf "(SV:C ~A)" v))
                  (SV:Var (n) (sprintf "(SV:Var ~A)" n))
                  (SV:Op (n args) (sprintf "(SV:Op ~A ~A)" n args))))))
 
   ;; A named value, bound by S:Let.
-  (define-datatype schedule-binding schedule-binding?
-    (SB:Val (name symbol?) (v schedule-value?)))
+  (define-datatype step-schedule-binding step-schedule-binding?
+    (SB:Val (name symbol?) (v step-schedule-value?)))
 
-  (set-record-printer! schedule-binding
+  (set-record-printer! step-schedule-binding
     (lambda (x out)
       (fprintf out "~A"
-               (cases schedule-binding x
+               (cases step-schedule-binding x
                  (SB:Val (n v) (sprintf "(SB:Val ~A ~A)" n v))))))
 
   ;;;; ------------------------------------------------------------
@@ -198,16 +198,16 @@
   ;;
   ;; hs is always a value referring to the stack, used only through the
   ;; stack primitives.
-  (define-datatype schedule-root schedule-root?
+  (define-datatype step-schedule-root step-schedule-root?
     (S:RootBefore)
-    (S:RootFound (i schedule-value?) (hs schedule-value?))
-    (S:RootAfter (i schedule-value?) (hs schedule-value?))
-    (S:RootStep  (hs schedule-value?)))
+    (S:RootFound (i step-schedule-value?) (hs step-schedule-value?))
+    (S:RootAfter (i step-schedule-value?) (hs step-schedule-value?))
+    (S:RootStep  (hs step-schedule-value?)))
 
-  (set-record-printer! schedule-root
+  (set-record-printer! step-schedule-root
     (lambda (x out)
       (fprintf out "~A"
-               (cases schedule-root x
+               (cases step-schedule-root x
                  (S:RootBefore () "(S:RootBefore)")
                  (S:RootFound (i hs) (sprintf "(S:RootFound ~A ~A)" i hs))
                  (S:RootAfter (i hs) (sprintf "(S:RootAfter ~A ~A)" i hs))
@@ -216,35 +216,35 @@
   (define (symbol-list? x) (and (list? x) (every symbol? x)))
 
   ;; One phase body, a small statement tree.
-  (define-datatype schedule-stmt schedule-stmt?
+  (define-datatype step-schedule-stmt step-schedule-stmt?
     ;; Pure bookkeeping bindings, then the rest of the body.
-    (S:Let (bnds (lambda (x) (every schedule-binding? x))) (rest schedule-stmt?))
+    (S:Let (bnds (lambda (x) (every step-schedule-binding? x))) (rest step-schedule-stmt?))
     ;; A primitive call binding its outputs: outs := prim(args), then rest.
     (S:Act (outs symbol-list?) (prim symbol?)
-           (args (lambda (x) (every schedule-value? x))) (rest schedule-stmt?))
+           (args (lambda (x) (every step-schedule-value? x))) (rest step-schedule-stmt?))
     ;; Matches the incoming root against a phase tag and binds its payload.
     (S:MatchRoot (tag (lambda (x) (memq x '(before step found after))))
-                 (outs symbol-list?) (rest schedule-stmt?))
+                 (outs symbol-list?) (rest step-schedule-stmt?))
     ;; A boolean guard over bound values.
-    (S:If (test schedule-value?) (ift schedule-stmt?) (iff schedule-stmt?))
+    (S:If (test step-schedule-value?) (ift step-schedule-stmt?) (iff step-schedule-stmt?))
     ;; Dispatches on a classification tag bound by a preceding S:Act;
     ;; each arm is (tag . body).
     (S:Case (subject symbol?)
             (arms (lambda (x)
-                    (every (lambda (a) (and (pair? a) (symbol? (car a)) (schedule-stmt? (cdr a))))
+                    (every (lambda (a) (and (pair? a) (symbol? (car a)) (step-schedule-stmt? (cdr a))))
                            x))))
     ;; Terminal: the next phase, the complete next state as field/value
     ;; pairs, and the new root (#f for flat-step).
     (S:Trans (phase symbol?)
              (fields (lambda (x)
-                       (every (lambda (f) (and (pair? f) (symbol? (car f)) (schedule-value? (cdr f))))
+                       (every (lambda (f) (and (pair? f) (symbol? (car f)) (step-schedule-value? (cdr f))))
                               x)))
-             (root (lambda (x) (or (not x) (schedule-root? x))))))
+             (root (lambda (x) (or (not x) (step-schedule-root? x))))))
 
-  (set-record-printer! schedule-stmt
+  (set-record-printer! step-schedule-stmt
     (lambda (x out)
       (fprintf out "~A"
-               (cases schedule-stmt x
+               (cases step-schedule-stmt x
                  (S:Let (bnds rest) (sprintf "(S:Let ~A ~A)" bnds rest))
                  (S:Act (outs prim args rest) (sprintf "(S:Act ~A <- ~A~A ~A)" outs prim args rest))
                  (S:MatchRoot (tag outs rest) (sprintf "(S:MatchRoot ~A ~A ~A)" tag outs rest))
@@ -253,13 +253,13 @@
                  (S:Trans (phase fields root) (sprintf "(S:Trans ~A ~A ~A)" phase fields root))))))
 
   ;; One named phase; its body is a single statement tree.
-  (define-datatype schedule-phase schedule-phase?
-    (S:Phase (name (lambda (x) (memq x '(run before step found after)))) (body schedule-stmt?)))
+  (define-datatype step-schedule-phase step-schedule-phase?
+    (S:Phase (name (lambda (x) (memq x '(run before step found after)))) (body step-schedule-stmt?)))
 
-  (set-record-printer! schedule-phase
+  (set-record-printer! step-schedule-phase
     (lambda (x out)
       (fprintf out "~A"
-               (cases schedule-phase x
+               (cases step-schedule-phase x
                  (S:Phase (name body) (sprintf "(S:Phase ~A ~A)" name body))))))
 
   ;; A scheduler: topology, the has-regime? flag (always #f for
@@ -269,7 +269,7 @@
     (S:Scheduler (topology (lambda (x) (memq x '(flat-step phase-cycle))))
                  (has-regime? boolean?)
                  (fields symbol-list?)
-                 (phases (lambda (x) (every schedule-phase? x)))
+                 (phases (lambda (x) (every step-schedule-phase? x)))
                  (init-phase symbol?)))
 
   (set-record-printer! step-scheduler
@@ -280,18 +280,18 @@
                    (sprintf "(S:Scheduler ~A has-regime?: ~A fields: ~A phases: ~A init: ~A)"
                             topology has-regime? fields phases init-phase))))))
 
-  (define (scheduler-topology s) (cases step-scheduler s (S:Scheduler (t h f p i) t)))
-  (define (scheduler-has-regime? s) (cases step-scheduler s (S:Scheduler (t h f p i) h)))
-  (define (scheduler-fields s) (cases step-scheduler s (S:Scheduler (t h f p i) f)))
-  (define (scheduler-phases s) (cases step-scheduler s (S:Scheduler (t h f p i) p)))
-  (define (scheduler-init-phase s) (cases step-scheduler s (S:Scheduler (t h f p i) i)))
-  (define (scheduler-phase-name ph) (cases schedule-phase ph (S:Phase (n b) n)))
-  (define (scheduler-phase-body ph) (cases schedule-phase ph (S:Phase (n b) b)))
+  (define (step-scheduler-topology s) (cases step-scheduler s (S:Scheduler (t h f p i) t)))
+  (define (step-scheduler-has-regime? s) (cases step-scheduler s (S:Scheduler (t h f p i) h)))
+  (define (step-scheduler-fields s) (cases step-scheduler s (S:Scheduler (t h f p i) f)))
+  (define (step-scheduler-phases s) (cases step-scheduler s (S:Scheduler (t h f p i) p)))
+  (define (step-scheduler-init-phase s) (cases step-scheduler s (S:Scheduler (t h f p i) i)))
+  (define (step-scheduler-phase-name ph) (cases step-schedule-phase ph (S:Phase (n b) n)))
+  (define (step-scheduler-phase-body ph) (cases step-schedule-phase ph (S:Phase (n b) b)))
 
   ;; The phase of scheduler s named name.
-  (define (scheduler-phase s name)
-    (or (find (lambda (ph) (eq? (scheduler-phase-name ph) name)) (scheduler-phases s))
-        (error 'scheduler-phase "no such phase" name)))
+  (define (step-scheduler-phase s name)
+    (or (find (lambda (ph) (eq? (step-scheduler-phase-name ph) name)) (step-scheduler-phases s))
+        (error 'step-scheduler-phase "no such phase" name)))
 
   ;;;; ------------------------------------------------------------
   ;;;; The two scheduler instances
