@@ -29,21 +29,25 @@
 ;;;; 0 the interpolation scratch, 1 the state at the step's start, 2 the
 ;;;; state at its end.
 ;;;;
-;;;; Model kernels and the stepper are called by name: cond-call builds the
-;;;; call of the model's condition kernel, and the stepper's kernels (from
-;;;; ode-codegen's tableau->crunch, 'rcl arithmetic) take the extra
-;;;; arguments p fld d r ext extev.
+;;;; The model is a hybrid CRUNCH model (make-crunch-hybrid-model): a
+;;;; CRUNCH problem (ode-codegen) whose kernels are described by the roles
+;;;; of their parameters, so that every call of a model kernel, and of the
+;;;; stepper generated for the model (method->crunch, 'rcl arithmetic), is
+;;;; derived from those descriptions.  The run kernel and the helpers take
+;;;; the model's context arguments; crunch-hybrid-link compiles a model's
+;;;; driver, and make-crunch-hybrid-context makes the buffers to run it.
 
 (module ode-crunch-hybrid
 
-  (crunch-hybrid-runtime crunch-hybrid-stack-capacity
+  (make-crunch-hybrid-model crunch-hybrid-link crunch-hybrid-model-driver
+   crunch-hybrid-runtime crunch-hybrid-stack-capacity
    step-scheduler->crunch
    make-crunch-hybrid-context crunch-hybrid-context? crunch-hybrid-context-reset!
    crunch-hybrid-run! crunch-hybrid-record crunch-hybrid-context-x
    crunch-hybrid-context-steps)
 
-  (import (scheme base) (scheme cxr) (chicken base) srfi-1 srfi-4 datatype
-          ode-crunch ode-step-scheduler)
+  (import (scheme base) (scheme cxr) (chicken base) srfi-1 srfi-4 datatype yasos
+          ode-tableau ode-crunch ode-problem ode-method ode-codegen ode-step-scheduler ode-hybrid)
 
   (define crunch-hybrid-stack-capacity 100)
 
@@ -52,19 +56,58 @@
   (define (sym . parts)
     (string->symbol (apply string-append (map (lambda (p) (if (symbol? p) (symbol->string p) p)) parts))))
 
-  ;; The CRUNCH definitions of the runtime, with names prefix_<helper>.
-  ;;
-  ;;   stepper    alist from step, dense and salt-error to the names of a
-  ;;              stepper's kernels (tableau->crunch, 'rcl)
-  ;;   stages     number of stages of that stepper
-  ;;   cond-call  #f, or (lambda (tv y e d r out) ...) returning the call of
-  ;;              the model's condition kernel
+  ;; The CRUNCH definitions of the runtime for hybrid CRUNCH model model
+  ;; stepping with method (an explicit method with the 'rcl kernel), in a
+  ;; unit named name.  The helpers that step or evaluate conditions take
+  ;; the model's context arguments, then its discrete state and regime
+  ;; flags.
   ;;
   ;; Returns an alist from helper symbols (controller, update-event, fixthr,
-  ;; adapt, detect, hs-...) to their names, and the list of definitions:
-  ;; (values names forms).
-  (define (crunch-hybrid-runtime prefix #!key stepper stages (cond-call #f) (maxiter 100))
-    (let* ((n (lambda (h) (sym prefix "_" h)))
+  ;; adapt, detect, hs-...) to references to those the unit defines, and
+  ;; from step, dense and salt-error to the stepper's kernels, and the
+  ;; units to link, the stepper's and the runtime's: (values names units).
+  (define (crunch-hybrid-runtime name method model #!key (maxiter 100))
+    (receive (su install) (method->crunch method model)
+      (receive (names forms)
+          (runtime-forms model stepper: install stages: (tableau-stages (method-tableau method))
+                         maxiter: maxiter)
+        (let ((u (make-crunch-unit name forms)))
+          (values (append (filter-map (lambda (e)
+                                        (and (memq (cdr e) (crunch-unit-locals u))
+                                             (cons (car e) (unit-ref u (cdr e)))))
+                                      names)
+                          install)
+                  (list su u))))))
+
+  ;; The name of a context argument in generated code.
+  (define (ctx-param name) (sym "x_" (symbol->string name)))
+
+  ;; The call (lambda (tv y e d r out) ...) of model kernel key, or #f
+  ;; when the model has none.
+  (define (model-call model key)
+    (and (crunch-problem-has-kernel? model key)
+         (lambda (tv y e d r out)
+           (crunch-problem-call model key
+                                (lambda (role)
+                                  (case role
+                                    ((time) tv) ((state) y) ((thresholds) e)
+                                    ((disc) d) ((regime) r) ((out) out)))
+                                ctx-param))))
+
+  ;; The arguments of a stepper kernel after its own: the model's stepper
+  ;; arguments, with d and r the expressions of the discrete state and
+  ;; regime flags.
+  (define (stepper-call-args model d r)
+    (map (lambda (a)
+           (case (car a)
+             ((disc) d) ((regime) r)
+             (else (ctx-param (cdr a)))))
+         (crunch-problem-stepper-args model)))
+
+  ;; The runtime's definitions with their local names: (values names forms),
+  ;; names an alist from helper symbols to local names.
+  (define (runtime-forms model #!key stepper stages (maxiter 100))
+    (let* ((n (lambda (h) (sym h)))
            (names `((controller . ,(n "controller")) (update-event . ,(n "update_event"))
                     (fixthr . ,(n "fixthr")) (adapt . ,(n "adapt"))
                     (evtest . ,(n "evtest")) (brent . ,(n "brent")) (detect . ,(n "detect"))
@@ -80,9 +123,12 @@
            (salt-error (cdr (assq 'salt-error stepper)))
            (cap crunch-hybrid-stack-capacity)
            (rec (+ cap 1))
-           (extra '(p fld d r ext extev))
+           (cond-call (model-call model 'cond))
+           (ctx (crunch-problem-context-types model))
+           (extra (append (map (lambda (c) (ctx-param (car c))) ctx) '(d r)))
+           (sargs (stepper-call-args model 'd 'r))
            (V 'f64vector) (I 's64vector)
-           (extra-t '(f64vector f64vector f64vector s64vector f64vector f64vector))
+           (extra-t (append (map cdr ctx) '(f64vector s64vector)))
            (ks-t (map (lambda (k) V) ks))
            ;; argument and result types of each helper
            (sigs `((controller (,V ,V float integer integer float) void)
@@ -198,7 +244,7 @@
                   (begin
                     (f64vector-set! sc 0 x) (f64vector-set! sc 1 h)
                     (f64vector-set! sc 2 0.0) (f64vector-set! sc 3 1.0)
-                    (,step sc y yout err ,@ks ytmp tvs ,@extra)
+                    (,step sc y yout err ,@ks ytmp tvs ,@sargs)
                     (f64vector-set! esc 0 abstol) (f64vector-set! esc 1 reltol)
                     (,salt-error esc err ,klast)
                     (,(nm 'controller) err C h cst new maxstep)
@@ -215,7 +261,7 @@
                 (let* ((dx (+ (* theta h) cx))
                        (ex (+ x dx)))
                   (f64vector-set! dsc 0 x) (f64vector-set! dsc 1 h) (f64vector-set! dsc 2 theta)
-                  (,dense dsc y y yi ,@ks ,klast ,@extra)
+                  (,dense dsc y y yi ,@ks ,klast ,@sargs)
                   (f64vector-set! tv 0 ex)
                   ,(cond-call 'tv 'yi 'e 'd 'r 'et)
                   (f64vector-ref et i)))
@@ -295,7 +341,7 @@
                           (if (and have (= tag 2))
                               (begin
                                 (f64vector-set! dsc 0 x) (f64vector-set! dsc 1 h) (f64vector-set! dsc 2 rth)
-                                (,dense dsc y y yi ,@ks ,klast ,@extra))
+                                (,dense dsc y y yi ,@ks ,klast ,@sargs))
                               (begin))
                           (f64vector-set! R 1 rx) (f64vector-set! R 2 rcx) (f64vector-set! R 3 rth)
                           (s64vector-set! RI 1 (if have tag 0))
@@ -395,7 +441,7 @@
   ;;   E0 E1 ET           the threshold buffers and the root finder's scratch
   ;;   D0 D1 R0 R1        discrete state and regime flag buffers
   ;;   err k_0.. ytmp tvs sc esc dsc tv   stepper and condition scratch
-  ;;   p fld ext extev    model parameters and inputs
+  ;;   context            the model's context arguments, in order
   ;;   REC                the recording buffer
   ;;
   ;; It returns the number of rows recorded.  A field that holds a buffer
@@ -419,31 +465,43 @@
   (define empty-stack-slot 4)
   (define interp-buffer 3)
 
+  ;; The unit of name holding forms, which define the run kernel: (values
+  ;; run unit), run a reference to the run kernel.
+  (define (run-unit name forms)
+    (let ((u (make-crunch-unit name forms)))
+      (values (unit-ref u 'run) u)))
+
   ;; The CRUNCH definitions of the run kernel for scheduler sch, with the
-  ;; runtime it calls.
+  ;; runtime it calls and the stepper of method (an explicit method with
+  ;; the 'rcl kernel) for hybrid CRUNCH model model.  The run kernel takes
+  ;; the model's context arguments, and calls its kernels as their
+  ;; descriptions give (make-crunch-hybrid-model).
   ;;
-  ;;   prefix        prefix of every generated name
-  ;;   stepper       alist from step, dense and salt-error to the names of
-  ;;                 a stepper's kernels (tableau->crunch, 'rcl), which
-  ;;                 take the extra arguments p fld d r ext extev
-  ;;   stages        number of stages of that stepper
-  ;;   cond-call     (lambda (tv y e d r out) ...): the call of the model's
-  ;;                 condition kernel, writing into out
-  ;;   pos-call      likewise for the response to a crossing; #f copies y
-  ;;   neg-call      the second response, applied to pos-call's result; #f
-  ;;                 for none
-  ;;   dsc-call      (lambda (tv y e d out) ...): the new discrete state; #f
-  ;;                 keeps it
-  ;;   regime-call   (lambda (e r out) ...): the new regime flags
+  ;;   name          the name of the unit holding the run kernel and the
+  ;;                 runtime
   ;;
-  ;; Returns the name of the run kernel and the list of definitions:
-  ;; (values run-name forms).
-  (define (step-scheduler->crunch sch prefix #!key stepper stages (cond-call #f) (pos-call #f) (neg-call #f)
-                                  (dsc-call #f) (regime-call #f) (maxiter 100))
+  ;; Returns a reference to the run kernel and the units to link, the
+  ;; stepper's and the run kernel's: (values run units).
+  (define (step-scheduler->crunch sch name method model #!key (maxiter 100))
+    (receive (su install) (method->crunch method model)
+      (receive (run u)
+          (scheduler-unit sch name model install (tableau-stages (method-tableau method)) maxiter)
+        (values run (list su u)))))
+
+  (define (scheduler-unit sch name model stepper stages maxiter)
+    (define cond-call (model-call model 'cond))
+    (define pos-call (model-call model 'pos))
+    (define neg-call (model-call model 'neg))
+    (define dsc-call (let ((f (model-call model 'dsc)))
+                       (and f (lambda (tv y e d out) (f tv y e d #f out)))))
+    (define regime-call (let ((f (model-call model 'regime)))
+                          (and f (lambda (e r out) (f #f #f e #f r out)))))
+    (define ctx (crunch-problem-context-types model))
+    (define ctx-params (map (lambda (c) (ctx-param (car c))) ctx))
     (receive (rt rt-forms)
-        (crunch-hybrid-runtime prefix stepper: stepper stages: stages cond-call: cond-call maxiter: maxiter)
+        (runtime-forms model stepper: stepper stages: stages maxiter: maxiter)
       (let* ((nm (lambda (k) (cdr (assq k rt))))
-             (P (lambda (h) (sym prefix "_" h)))
+             (P (lambda (h) (sym h)))
              (run-name (P "run"))
              (ysel (P "ysel")) (esel (P "esel")) (dsel (P "dsel")) (rsel (P "rsel"))
              (gt (P "gt")) (resthr (P "resthr")) (record (P "record")) (vcopy (P "vcopy"))
@@ -548,7 +606,7 @@
                   (let* ((d+r (dr as 7)) (h (a- 5)) (x (a- 4)) (y (a- 3)) (ynext (a- 2)) (cst (a- 1))
                          (hu (fresh 'hu)) (cst2 (fresh 'cst)))
                     `(let ((,hu (,(nm 'adapt) RI C ,(Y y) ,(Y ynext) err ,@ks ytmp tvs sc esc
-                                 p fld ,(D (car d+r)) ,(Rg (cadr d+r)) ext extev
+                                 ,@ctx-params ,(D (car d+r)) ,(Rg (cadr d+r))
                                  ,x ,h ,cst (remainder (+ ,cst 1) 3) (remainder (+ ,cst 2) 3)
                                  abstol reltol maxstep)))
                        (if (< ,hu 0.0)
@@ -560,7 +618,8 @@
                   ;; (h w x y theta)
                   `(begin
                      (f64vector-set! dsc 0 ,(a 2)) (f64vector-set! dsc 1 ,(a 0)) (f64vector-set! dsc 2 ,(a 4))
-                     (,dense dsc ,(Y (a 3)) ,(Y (a 3)) YI ,@ks ,klast p fld ,(D 'f_d) ,(Rg 'f_r) ext extev)
+                     (,dense dsc ,(Y (a 3)) ,(Y (a 3)) YI ,@ks ,klast
+                             ,@(stepper-call-args model (D 'f_d) (Rg 'f_r)))
                      ,(rest (extend env outs '(ybuf) (list interp-buffer)))))
                  ((eval-condition)
                   ;; (x y e [d r] ext extev enext)
@@ -578,7 +637,7 @@
                     `(begin
                        (,(nm 'detect) R RI ,(a 2) ,(a 3) ,(a 0) ,(Y (a 4)) ,(E (a 5)) ,(a 6) ,(a 7)
                         ,(Y (a 8)) ,(E (a 9)) ,excl YI ,@ks dsc ET tv
-                        p fld ,(D (car d+r)) ,(Rg (cadr d+r)) ext extev)
+                        ,@ctx-params ,(D (car d+r)) ,(Rg (cadr d+r)))
                        (let* ((,tag (s64vector-ref RI 1)) (,i (s64vector-ref RI 2))
                               (,ex (f64vector-ref R 1)) (,ecx (f64vector-ref R 2)) (,eth (f64vector-ref R 3))
                               (,code (s64vector-ref RI 3))
@@ -716,8 +775,8 @@
         (define V 'f64vector) (define I 's64vector)
         (define (si f) `(s64vector-ref SI ,(cdr (assq f state-index))))
 
-        (values
-         run-name
+        (run-unit
+         name
          (append
           rt-forms
           `((: (,ysel integer ,V ,V ,V ,V) ,V)
@@ -765,10 +824,10 @@
                   (f64vector-set! REC (+ (+ (+ (+ (+ o ,record-base) ny) ne) nd) j)
                                   (exact->inexact (s64vector-ref r j))))))
             (: (,run-name ,V ,I ,V ,V ,V ,I ,V ,V ,V ,V ,V ,V ,V ,V ,V ,I ,I
-                          ,V ,@(map (lambda (k) V) ks) ,V ,V ,V ,V ,V ,V ,V ,V ,V ,V ,V)
+                          ,V ,@(map (lambda (k) V) ks) ,V ,V ,V ,V ,V ,V ,@(map cdr ctx) ,V)
                integer)
             (define (,run-name S SI C H R RI Y0 Y1 Y2 YI E0 E1 ET D0 D1 R0 R1
-                               err ,@ks ytmp tvs sc esc dsc tv p fld ext extev REC)
+                               err ,@ks ytmp tvs sc esc dsc tv ,@ctx-params REC)
               (let* ((tmax (f64vector-ref S 2)) (abstol (f64vector-ref S 3))
                      (reltol (f64vector-ref S 4)) (maxstep (f64vector-ref S 5))
                      (maxk ,(si 'maxk)) (cap ,(si 'cap))
@@ -784,6 +843,149 @@
                       ,dispatch))))))))))
 
   ;;;; ------------------------------------------------------------
+  ;;;; Hybrid models written in CRUNCH
+  ;;;; ------------------------------------------------------------
+
+  ;; What a hybrid CRUNCH model holds besides its problem: the sizes of
+  ;; its discrete state and regime flags, and an alist from methods to the
+  ;; run kernels of its compiled drivers.
+  (define-record-type crunch-hybrid-info
+    (make-crunch-hybrid-info nd nr drivers)
+    crunch-hybrid-info?
+    (nd info-nd) (nr info-nr) (drivers info-drivers info-drivers-set!))
+
+  (define-operation (crunch-hybrid-model-info m) #f)
+
+  (define (info-of who m)
+    (or (crunch-hybrid-model-info m) (error who "not a hybrid CRUNCH model" m)))
+
+  ;; A hybrid model (ode-hybrid) whose kernels are those of unit, a CRUNCH
+  ;; unit.  It is a CRUNCH problem (ode-codegen's make-crunch-problem) for
+  ;; its right-hand side rhs, whose other kernels cond, pos, neg, dsc and
+  ;; regime (each #f when the model has none) are described as
+  ;;
+  ;;   (name role: param ...)
+  ;;
+  ;; with the roles time (a one-element f64vector), state, thresholds,
+  ;; disc (the discrete state, an f64vector), regime (the regime flags, an
+  ;; s64vector of 1 and 0) and out; every other parameter is a context
+  ;; argument (make-crunch-problem).  The right-hand side may take disc and
+  ;; regime too.  n, nev, nd and nr are the sizes of y, of the thresholds,
+  ;; of the discrete state and of the regime flags.  kernels describes
+  ;; further kernels of the unit to compile with the model, as in
+  ;; make-crunch-problem (for crunch-problem-kernel).
+  ;;
+  ;; The model's procedures (hybrid-model-rhs! and the others) are Scheme
+  ;; procedures over the compiled kernels, linked on first use; drivers
+  ;; compiled with crunch-hybrid-link run the kernels in native code.
+  (define (make-crunch-hybrid-model #!key n (nev 0) (nd 0) (nr 0) unit rhs (cond #f) (pos #f) (neg #f)
+                                    (dsc #f) (regime #f) (context '()) (kernels '()))
+    (let* ((descs (filter-map (lambda (k v) (and v (cons k v)))
+                              '(cond pos neg dsc regime) (list cond pos neg dsc regime)))
+           (base (make-crunch-problem n: n unit: unit rhs: rhs context: context
+                                      kernels: (append descs kernels)))
+           (info (make-crunch-hybrid-info nd nr '()))
+           (has (lambda (k) (and (assq k descs) #t)))
+           (proc (lambda (k roles) (crunch-problem-procedure base k roles)))
+           (tv (make-f64vector 1 0.0))
+           (empty (make-f64vector 0))
+           (rs (make-s64vector nr 0))
+           (rs-current (make-s64vector nr 0)))
+      ;; regime flags: a vector of booleans into an s64vector of 1 and 0
+      (define (flags->s64! r buf)
+        (when r
+          (do ((i 0 (+ i 1))) ((= i nr))
+            (s64vector-set! buf i (if (vector-ref r i) 1 0))))
+        buf)
+      (define (dv d) (or d empty))
+      (define (response k)
+        (and (has k)
+             (let ((f (proc k '(time state thresholds disc regime out))))
+               (lambda (t y e d r yout)
+                 (f64vector-set! tv 0 t)
+                 (f tv y e (dv d) (flags->s64! r rs) yout)
+                 yout))))
+      (let ((rhs! (let ((f (proc 'rhs '(time state disc regime out))))
+                    (lambda (t y d r ydot)
+                      (f64vector-set! tv 0 t)
+                      (f tv y (dv d) (flags->s64! r rs) ydot))))
+            (cond! (response 'cond))
+            (pos! (response 'pos))
+            (neg! (response 'neg))
+            (dsc* (and (has 'dsc)
+                       (let ((f (proc 'dsc '(time state thresholds disc regime out))))
+                         (lambda (t y e d)
+                           (let ((dout (make-f64vector nd 0.0)))
+                             (f64vector-set! tv 0 t)
+                             (f tv y e (dv d) rs dout)
+                             dout)))))
+            (regime* (and (has 'regime)
+                          (let ((f (proc 'regime '(time state thresholds disc regime out))))
+                            (lambda (e r)
+                              (let ((rout (make-s64vector nr 0)))
+                                (f tv empty e empty (flags->s64! r rs) rout)
+                                (list->vector (map (lambda (x) (not (= x 0))) (s64vector->list rout)))))))))
+        (when (and (has 'regime) (not (has 'cond)))
+          (error 'make-crunch-hybrid-model "a model with regimes needs cond"))
+        (when (and (has 'cond) (not (has 'regime)) (not (has 'pos)))
+          (error 'make-crunch-hybrid-model "a model with conditions needs pos"))
+        (object-with-ancestors ((problem base))
+         ((hybrid-model? self) #t)
+         ((crunch-hybrid-model-info self) info)
+         ((hybrid-model-n self) n)
+         ((hybrid-model-nev self) nev)
+         ((hybrid-model-rhs! self) rhs!)
+         ((hybrid-model-cond! self) cond!)
+         ((hybrid-model-pos! self) pos!)
+         ((hybrid-model-neg! self) neg!)
+         ((hybrid-model-dsc self) dsc*)
+         ((hybrid-model-regime self) regime*)
+         ((hybrid-model-set-discrete! self d r)
+          (crunch-problem-set-discrete! base (dv d) (if r (flags->s64! r (make-s64vector nr 0)) rs-current)))))))
+
+  (define (same-method? a b)
+    (and (eq? (method-tableau a) (method-tableau b)) (eq? (method-kernel a) (method-kernel b))))
+
+  ;; The run kernel of the compiled driver of hybrid CRUNCH model model
+  ;; with method, or #f when they have not been linked.
+  (define (crunch-hybrid-model-driver model method)
+    (let ((e (find (lambda (e) (same-method? (car e) method))
+                   (info-drivers (info-of 'crunch-hybrid-model-driver model)))))
+      (and e (cdr e))))
+
+  ;; Links, compiles and loads one module holding, for each item (model .
+  ;; method), the compiled driver of hybrid CRUNCH model model stepping
+  ;; with method (an explicit method with the 'rcl kernel), with the step
+  ;; scheduler of the model's shape (hybrid-model-step-scheduler).  The
+  ;; models' kernels and steppers are linked into the same module.
+  ;; Returns #t when the module was compiled, #f when it is interpreted;
+  ;; the keys are those of crunch-link.
+  (define (crunch-hybrid-link items #!key (backend 'compiled) (cache-directory (ode-crunch-cache-directory))
+                              (csc (ode-crunch-csc)) (on-failure #f) (maxiter 100))
+    (let ((more
+           (map (lambda (item i)
+                  (let* ((model (car item)) (method (cdr item))
+                         (info (info-of 'crunch-hybrid-link model))
+                         (name (sym (symbol->string (crunch-unit-name (problem-crunch model)))
+                                    "_drv" (number->string i) "_" (symbol->string (method-name method)))))
+                    (unless (eq? (method-kernel method) 'rcl)
+                      (error 'crunch-hybrid-link "the driver needs a method with the 'rcl kernel"
+                             (method-name method)))
+                    (receive (run units)
+                        (step-scheduler->crunch (hybrid-model-step-scheduler model) name method model
+                                                maxiter: maxiter)
+                      (list units `(((driver ,i) . ,run))
+                            (lambda (K)
+                              (info-drivers-set!
+                               info (cons (cons method (alist-ref `(driver ,i) K equal?))
+                                          (remove (lambda (e) (same-method? (car e) method))
+                                                  (info-drivers info)))))))))
+                items (iota (length items)))))
+      (crunch-link (map (lambda (item) (cons (cdr item) (car item))) items)
+                   backend: backend cache-directory: cache-directory csc: csc on-failure: on-failure
+                   more: more)))
+
+  ;;;; ------------------------------------------------------------
   ;;;; Run contexts
   ;;;; ------------------------------------------------------------
 
@@ -792,26 +994,30 @@
   ;; recording buffer, which grows when a run fills it.
   (define-record-type crunch-hybrid-context
     (%make-crunch-hybrid-context run phase-cycle? n nev nd nr S SI C H R RI Y E ET D Rg
-                                 scratch p fld ext extev rec width)
+                                 scratch model rec width)
     crunch-hybrid-context?
     (run ctx-run) (phase-cycle? ctx-phase-cycle?)
     (n ctx-n) (nev ctx-nev) (nd ctx-nd) (nr ctx-nr)
     (S ctx-S) (SI ctx-SI) (C ctx-C) (H ctx-H) (R ctx-R) (RI ctx-RI)
     (Y ctx-Y) (E ctx-E) (ET ctx-ET) (D ctx-D) (Rg ctx-Rg)
-    (scratch ctx-scratch) (p ctx-p) (fld ctx-fld) (ext ctx-ext) (extev ctx-extev)
+    (scratch ctx-scratch) (model ctx-model)
     (rec ctx-rec ctx-rec-set!) (width ctx-width))
 
-  ;; A context for the run kernel run (a procedure installed from the
-  ;; module that step-scheduler->crunch's definitions were compiled in).
+  ;; A context for the compiled driver of hybrid CRUNCH model model with
+  ;; method (an explicit method with the 'rcl kernel), linking them first
+  ;; (crunch-hybrid-link) when they have not been.  The model's context
+  ;; arguments are passed as they are at each run.
   ;;
-  ;;   n nev nd nr     sizes of y, e, d and r
-  ;;   stages          number of stages of the kernel's stepper
-  ;;   phase-cycle?    whether the scheduler is a phase-cycle one
-  ;;   p fld ext extev the model's parameter and input vectors
   ;;   capacity        initial number of rows of the recording buffer
-  (define (make-crunch-hybrid-context run n #!key (nev 0) (nd 0) (nr 0) stages (phase-cycle? (> nev 0))
-                                      (p (make-f64vector 0)) (fld (make-f64vector 0))
-                                      (ext (make-f64vector 0)) (extev (make-f64vector 0)) (capacity 1024))
+  (define (make-crunch-hybrid-context model method #!key (capacity 1024))
+    (let* ((info (info-of 'make-crunch-hybrid-context model))
+           (run (or (crunch-hybrid-model-driver model method)
+                    (begin (apply crunch-hybrid-link (list (cons model method)) (crunch-problem-link-options model))
+                           (crunch-hybrid-model-driver model method))))
+           (n (hybrid-model-n model)) (nev (hybrid-model-nev model))
+           (nd (info-nd info)) (nr (info-nr info))
+           (stages (tableau-stages (method-tableau method)))
+           (phase-cycle? (crunch-problem-has-kernel? model 'cond)))
     (let ((width (+ record-base n nev nd nr))
           (f (lambda (k) (make-f64vector k 0.0))))
       (%make-crunch-hybrid-context
@@ -823,7 +1029,7 @@
        ;; err, the stages, ytmp tvs sc esc dsc tv
        (append (list (f n)) (list-tabulate stages (lambda (i) (f n)))
                (list (f n) (f 1) (f 4) (f 2) (f 3) (f 1)))
-       p fld ext extev (f (* capacity width)) width)))
+       model (f (* capacity width)) width))))
 
   (define (si-set! ctx f v) (s64vector-set! (ctx-SI ctx) (cdr (assq f state-index)) v))
   (define (si-ref ctx f) (s64vector-ref (ctx-SI ctx) (cdr (assq f state-index))))
@@ -869,7 +1075,7 @@
                            (append (list S (ctx-SI ctx) (ctx-C ctx) (ctx-H ctx) (ctx-R ctx) (ctx-RI ctx))
                                    (ctx-Y ctx) (ctx-E ctx) (list (ctx-ET ctx)) (ctx-D ctx) (ctx-Rg ctx)
                                    (ctx-scratch ctx)
-                                   (list (ctx-p ctx) (ctx-fld ctx) (ctx-ext ctx) (ctx-extev ctx) (ctx-rec ctx)))))
+                                   (problem-context (ctx-model ctx)) (list (ctx-rec ctx)))))
               (status (si-ref ctx 'status)))
           (unless (= status 0)
             (error 'crunch-hybrid-run!

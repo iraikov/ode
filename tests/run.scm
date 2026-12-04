@@ -4,7 +4,7 @@
 ;;;; tableau catalog.
 
 (import (scheme base) (scheme inexact) (scheme read) (scheme file)
-        (chicken base) (chicken condition) (chicken format) (only (chicken sort) sort)
+        (chicken base) (chicken condition) (chicken format) (only (chicken string) substring-index) (only (chicken sort) sort)
         srfi-1 srfi-4 test
         ode-coeff ode-tableau ode-tableau-catalog ode-events
         datatype matchable ode-step-scheduler ode-hybrid
@@ -248,6 +248,7 @@
 (include "step-scheduler.scm")
 (include "hybrid.scm")
 (include "solver-events.scm")
+(include "crunch-units.scm")
 (include "stepper-codegen.scm")
 (include "crunch-hybrid.scm")
 

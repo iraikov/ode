@@ -4,7 +4,7 @@
  (license "GPL-3")
  (category math)
  (author "Ivan Raikov")
- (version "0.1")
+ (version "0.2")
  (dependencies srfi-1 srfi-4 srfi-69 datatype matchable yasos mathh (crunch "0.9996"))
  (test-dependencies test)
  (components
@@ -26,6 +26,13 @@
              (source "erk.scm")
              (component-dependencies ode-vspace ode-tableau)
              (csc-options "-O3" "-d1"))
+  (extension ode-problem
+             (source "problem.scm")
+             (csc-options "-O2" "-d1"))
+  (extension ode-method
+             (source "method.scm")
+             (component-dependencies ode-tableau ode-vspace ode-erk ode-problem)
+             (csc-options "-O2" "-d1"))
   (extension ode-control
              (source "control.scm")
              (component-dependencies ode-vspace)
@@ -42,17 +49,20 @@
              (csc-options "-O2" "-d1"))
   (extension ode-codegen
              (source "stepper-codegen.scm")
-             (component-dependencies ode-tableau ode-vspace ode-erk ode-crunch)
+             (component-dependencies ode-tableau ode-vspace ode-erk ode-crunch ode-problem ode-method)
              (csc-options "-O2" "-d1"))
   (extension ode-crunch-hybrid
              (source "crunch-hybrid.scm")
-             (component-dependencies ode-crunch)
+             (component-dependencies ode-tableau ode-crunch ode-problem ode-method ode-codegen
+                                     ode-step-scheduler ode-hybrid)
              (csc-options "-O2" "-d1"))
   (extension ode-solver
              (source "solver.scm")
-             (component-dependencies ode-vspace ode-tableau ode-erk ode-control ode-events)
+             (component-dependencies ode-vspace ode-tableau ode-erk ode-control ode-events
+                                     ode-problem ode-method)
              (csc-options "-O3" "-d1"))
   (extension ode-hybrid
              (source "hybrid.scm")
-             (component-dependencies ode-vspace ode-tableau ode-erk ode-events ode-step-scheduler ode-solver)
+             (component-dependencies ode-vspace ode-tableau ode-erk ode-events ode-step-scheduler
+                                     ode-problem ode-method ode-solver)
              (csc-options "-O3" "-d1"))))

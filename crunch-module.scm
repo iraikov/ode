@@ -3,16 +3,34 @@
 ;;;; Compiles generated code with the embedded CRUNCH compiler of the
 ;;;; crunch egg and loads it into the running process.
 ;;;;
-;;;; A generated module is a CHICKEN module whose (crunch ...) form defines
-;;;; kernels: procedures over numeric vectors.  Every generated name
-;;;; contains crunch-id-placeholder, which is replaced by an identifier
-;;;; derived from the module's text, because the C names of all loaded
-;;;; kernels share one namespace.  When loaded, the module hands an alist
-;;;; from keys to its kernels to ode-crunch-install-module!.
+;;;; Generated code is written in units.  A unit is a named group of
+;;;; CRUNCH forms (type declarations and definitions) with its own
+;;;; namespace: the names it defines at top level are its local names,
+;;;; and code in the unit refers to them by those names.  Code in one
+;;;; unit refers to an exported name of another unit through a reference
+;;;; made by unit-ref.  The crunch-unit form writes a unit as quasiquoted
+;;;; code, so that ,expr inserts a value computed in Scheme:
 ;;;;
-;;;; crunch-compile-module compiles a module into a loadable library in a
-;;;; cache directory, named after the hash of its text, and loads it; a
-;;;; later process with the same text loads the library without compiling.
+;;;;   (crunch-unit vdp (export rhs)
+;;;;     (: (rhs f64vector f64vector f64vector) void)
+;;;;     (define (rhs tv y dy) ...))
+;;;;
+;;;; A local binding (let, let*, letrec, do, lambda, or a parameter or
+;;;; inner definition) of a unit's local name is an error, so that every
+;;;; occurrence of a local name in a unit means the unit-level definition.
+;;;;
+;;;; crunch-link-units puts units into one module: a CHICKEN module whose
+;;;; (crunch ...) form holds the units' code, and which, when loaded,
+;;;; hands an alist from keys to its kernels to ode-crunch-install-module!.
+;;;; The C names of all loaded kernels share one namespace, so every local
+;;;; name becomes unit_ID_name, where ID is a hash of the module's code.
+;;;; The hash is taken over the module written with the names unit_name,
+;;;; which contain no ID; the names are then renamed in the code itself,
+;;;; not in its text.
+;;;;
+;;;; crunch-compile-module compiles a linked module into a loadable library
+;;;; in a cache directory, named after the module's ID, and loads it; a
+;;;; later process with the same code loads the library without compiling.
 ;;;; When the compiler fails or is missing, the body of the (crunch ...)
 ;;;; form, read back from the same text, is evaluated by the interpreter
 ;;;; instead, so interpreted and compiled kernels always come from
@@ -26,7 +44,10 @@
 
 (module ode-crunch
 
-  (crunch-id-placeholder crunch-flonum crunch-module-text crunch-compile-module
+  (crunch-unit make-crunch-unit crunch-unit? crunch-unit-name crunch-unit-locals
+   crunch-unit-exports crunch-unit-forms unit-ref crunch-ref? crunch-ref-unit crunch-ref-name
+   crunch-link-units linked-module? linked-module-id linked-module-key linked-module-text
+   crunch-flonum crunch-compile-module
    ode-crunch-install-module! ode-crunch-cache-directory ode-crunch-csc
    crunch-source-hash)
 
@@ -35,15 +56,13 @@
           (chicken process-context posix) (chicken platform) (chicken string)
           (chicken format) (chicken port) (chicken condition) (chicken bitwise)
           (chicken eval) (chicken flonum) (chicken io) (chicken pretty-print)
-          (only srfi-1 filter-map find append-map)
+          (only srfi-1 filter-map find append-map every delete-duplicates)
           srfi-69)
-  (import-for-syntax scheme (chicken base) (chicken io))
+  (import-for-syntax scheme (chicken base) (chicken io) (chicken syntax))
 
   ;;;; ------------------------------------------------------------
   ;;;; Settings
   ;;;; ------------------------------------------------------------
-
-  (define crunch-id-placeholder "CRUNCHMODULEID")
 
   ;; The directory holding compiled modules: $ODE_KERNEL_CACHE, else
   ;; $XDG_CACHE_HOME/ode/kernels, else ~/.cache/ode/kernels.  #f compiles in
@@ -126,23 +145,223 @@
                (k (- (integer-length (denominator q)) 1)))
           `(* ,(exact->inexact (numerator q)) (fpexpt 2.0 ,(exact->inexact (- k)))))))
 
-  ;; The text of a module whose (crunch ...) form holds crunch-forms
-  ;; (declarations and definitions), and which installs install, an alist
-  ;; from keys to the names of its kernels.
-  (define (crunch-module-text crunch-forms install)
+  ;;;; ------------------------------------------------------------
+  ;;;; Units
+  ;;;; ------------------------------------------------------------
+
+  (define-record-type crunch-unit-type
+    (%make-crunch-unit name locals exports forms)
+    crunch-unit?
+    (name crunch-unit-name) (locals crunch-unit-locals)
+    (exports crunch-unit-exports) (forms crunch-unit-forms))
+
+  ;; A reference to the local name `name` of the unit named `unit`.
+  (define-record-type crunch-ref
+    (make-crunch-ref unit name)
+    crunch-ref?
+    (unit crunch-ref-unit) (name crunch-ref-name))
+
+  ;; The name a top-level form defines or declares, or #f.
+  (define (form-local f)
+    (and (pair? f) (pair? (cdr f))
+         (memq (car f) '(define :))
+         (let ((target (cadr f)))
+           (cond ((symbol? target) target)
+                 ((and (pair? target) (symbol? (car target))) (car target))
+                 (else #f)))))
+
+  ;; Signals an error when a binding inside forms binds one of locals.
+  (define (check-shadowing who locals forms)
+    (define (bad v form)
+      (error 'crunch-unit "a local binding shadows a unit-level name" who v
+             (if (pair? form) (car form) form)))
+    (define (check-var v form)
+      (when (and (symbol? v) (memq v locals)) (bad v form)))
+    (define (check-formals fs form)
+      (cond ((symbol? fs) (check-var fs form))
+            ((pair? fs) (check-var (car fs) form) (check-formals (cdr fs) form))))
+    (define (check-bindings bs form)
+      (when (list? bs)
+        (for-each (lambda (b)
+                    (if (pair? b)
+                        (begin (check-var (car b) form) (walk-list (cdr b)))
+                        (check-var b form)))
+                  bs)))
+    (define (walk-list xs)
+      (cond ((pair? xs) (walk (car xs) #f) (walk-list (cdr xs)))))
+    (define (walk x top?)
+      (when (pair? x)
+        (case (car x)
+          ((quote) #t)
+          ((let)
+           (cond ((and (pair? (cdr x)) (symbol? (cadr x)) (pair? (cddr x)))
+                  (check-var (cadr x) x)
+                  (check-bindings (caddr x) x)
+                  (walk-list (cdddr x)))
+                 ((pair? (cdr x))
+                  (check-bindings (cadr x) x)
+                  (walk-list (cddr x)))))
+          ((let* letrec letrec*)
+           (when (pair? (cdr x))
+             (check-bindings (cadr x) x)
+             (walk-list (cddr x))))
+          ((do)
+           (when (pair? (cdr x))
+             (check-bindings (cadr x) x)
+             (walk-list (cddr x))))
+          ((lambda)
+           (when (pair? (cdr x))
+             (check-formals (cadr x) x)
+             (walk-list (cddr x))))
+          ((define)
+           (when (pair? (cdr x))
+             (let ((target (cadr x)))
+               (if (pair? target)
+                   (begin (unless top? (check-var (car target) x))
+                          (check-formals (cdr target) x))
+                   (unless top? (check-var target x)))
+               (walk-list (cddr x)))))
+          (else (walk-list x)))))
+    (for-each (lambda (f) (walk f #t)) forms))
+
+  ;; A unit named name (a symbol or string) holding the CRUNCH forms
+  ;; forms.  export is the list of local names other units may refer to,
+  ;; or #t for all of them.
+  (define (make-crunch-unit name forms #!key (export #t))
+    (let* ((name (if (string? name) (string->symbol name) name))
+           (locals (delete-duplicates (filter-map form-local forms) eq?))
+           (exports (if (eq? export #t) locals export)))
+      (unless (symbol? name)
+        (error 'make-crunch-unit "a unit name is a symbol or string" name))
+      (for-each (lambda (e)
+                  (unless (memq e locals)
+                    (error 'make-crunch-unit "exported name is not defined in the unit" name e)))
+                exports)
+      (check-shadowing name locals forms)
+      (%make-crunch-unit name locals exports forms)))
+
+  ;; (crunch-unit name [(export id ...)] form ...): a unit whose forms are
+  ;; quasiquoted.  Without an export clause every local name is exported.
+  (define-syntax crunch-unit
+    (er-macro-transformer
+     (lambda (form r c)
+       (let* ((name (cadr form))
+              (rest (cddr form))
+              (spec (and (pair? rest) (pair? (car rest))
+                         (eq? (strip-syntax (caar rest)) 'export)
+                         (car rest)))
+              (body (if spec (cdr rest) rest)))
+         `(,(r 'make-crunch-unit) (,(r 'quote) ,name) (,(r 'quasiquote) ,body)
+           ,@(if spec `(export: (,(r 'quote) ,(cdr spec))) '()))))))
+
+  ;; A reference to the exported name `name` of unit u, for use in the
+  ;; code of another unit or in the install alist of crunch-link-units.
+  (define (unit-ref u name)
+    (unless (memq name (crunch-unit-exports u))
+      (error 'unit-ref "name is not exported by the unit" (crunch-unit-name u) name))
+    (make-crunch-ref (crunch-unit-name u) name))
+
+  ;;;; ------------------------------------------------------------
+  ;;;; Linking
+  ;;;; ------------------------------------------------------------
+
+  (define-record-type linked-module
+    (make-linked-module id key text)
+    linked-module?
+    (id linked-module-id) (key linked-module-key) (text linked-module-text))
+
+  ;; A string with every character other than a letter, digit or
+  ;; underscore replaced by an underscore.
+  (define (c-identifier x)
+    (list->string
+     (map (lambda (ch) (if (or (char-alphabetic? ch) (char-numeric? ch) (char=? ch #\_)) ch #\_))
+          (string->list (if (symbol? x) (symbol->string x) x)))))
+
+  ;; forms with every local name of its unit and every reference renamed
+  ;; by (namer unit-name local-name).  Quoted data is left alone.
+  (define (rename-forms forms local? namer unit)
+    (define (rename x)
+      (cond ((symbol? x) (if (local? x) (namer unit x) x))
+            ((crunch-ref? x) (namer (crunch-ref-unit x) (crunch-ref-name x)))
+            ((pair? x) (if (eq? (car x) 'quote) x (rename-list x)))
+            (else x)))
+    (define (rename-list x)
+      (cond ((pair? x) (cons (rename (car x)) (rename-list (cdr x))))
+            ((null? x) '())
+            (else (rename x))))
+    (rename-list forms))
+
+  ;; The text of the module of the given (crunch ...) forms, installing
+  ;; install (an alist from keys to kernel names), for module id id (#f
+  ;; for the text that is hashed).
+  (define (module-text id forms install)
     (parameterize ((flonum-print-precision 17))
       (call-with-output-string
        (lambda (p)
-         (pp `(module ,(string->symbol (string-append "crunch-module-" crunch-id-placeholder)) ()
+         (pp `(module ,(string->symbol (if id (string-append "crunch-module-" id) "crunch-module")) ()
                 (import scheme (chicken base) (chicken foreign) (chicken flonum)
                         (chicken number-vector) crunch (crunch c)
                         (only ode-crunch ode-crunch-install-module!))
                 (include "crunch-numvector-fix.scm")
-                (crunch ,@crunch-forms)
+                (crunch ,@forms)
                 (ode-crunch-install-module!
-                 ,crunch-id-placeholder
+                 ,(or id "")
                  (list ,@(map (lambda (k) `(cons ',(car k) ,(cdr k))) install))))
              p)))))
+
+  ;; The module holding the code of units, a list of units with distinct
+  ;; names, and installing install, an alist from keys to references
+  ;; (unit-ref) to the kernels to install under those keys.
+  (define (crunch-link-units units install)
+    (define (check-names)
+      (let ((names (map crunch-unit-name units))
+            (seen (make-hash-table equal?)))
+        (unless (= (length names) (length (delete-duplicates names eq?)))
+          (error 'crunch-link-units "two units have the same name" names))
+        ;; unit_name must be distinct for distinct (unit, name) pairs
+        (for-each
+         (lambda (u)
+           (for-each
+            (lambda (l)
+              (let* ((c (string-append (c-identifier (crunch-unit-name u)) "_" (c-identifier l)))
+                     (prev (hash-table-ref/default seen c #f)))
+                (when prev
+                  (error 'crunch-link-units "two local names give the same C name"
+                         prev (cons (crunch-unit-name u) l)))
+                (hash-table-set! seen c (cons (crunch-unit-name u) l))))
+            (crunch-unit-locals u)))
+         units)))
+    (define (check-ref r)
+      (let ((u (find (lambda (u) (eq? (crunch-unit-name u) (crunch-ref-unit r))) units)))
+        (unless (and u (memq (crunch-ref-name r) (crunch-unit-locals u)))
+          (error 'crunch-link-units "reference to a unit that is not linked"
+                 (crunch-ref-unit r) (crunch-ref-name r)))))
+    (define (code namer)
+      (append-map (lambda (u)
+                    (let ((locals (crunch-unit-locals u)))
+                      (rename-forms (crunch-unit-forms u)
+                                    (lambda (s) (memq s locals))
+                                    (lambda (unit l)
+                                      (check-ref (make-crunch-ref unit l))
+                                      (namer unit l))
+                                    (crunch-unit-name u))))
+                  units))
+    (define (installed namer)
+      (map (lambda (k)
+             (let ((r (cdr k)))
+               (unless (crunch-ref? r)
+                 (error 'crunch-link-units "an installed kernel is given by unit-ref" (car k) r))
+               (check-ref r)
+               (cons (car k) (namer (crunch-ref-unit r) (crunch-ref-name r)))))
+           install))
+    (check-names)
+    (let* ((plain (lambda (unit l)
+                    (string->symbol (string-append (c-identifier unit) "_" (c-identifier l)))))
+           (key (module-text #f (code plain) (installed plain)))
+           (id (crunch-source-hash key))
+           (final (lambda (unit l)
+                    (string->symbol (string-append (c-identifier unit) "_" id "_" (c-identifier l))))))
+      (make-linked-module id key (module-text id (code final) (installed final)))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Utilities
@@ -160,14 +379,6 @@
       (let ((t (number->string x 16)))
         (string-append (make-string (- 8 (string-length t)) #\0) t)))
     (string-append (hex8 (fnv 2166136261)) (hex8 (fnv 84696351))))
-
-  (define (string-replace-all s from to)
-    (let ((n (string-length from)))
-      (let loop ((start 0) (acc '()))
-        (let ((k (substring-index from s start)))
-          (if k
-              (loop (+ k n) (cons to (cons (substring s start k) acc)))
-              (apply string-append (reverse (cons (substring s start) acc))))))))
 
   (define (read-file path)
     (and (file-exists? path) (call-with-input-file path (lambda (p) (read-string #f p)))))
@@ -283,8 +494,8 @@
        (cdr crunch-form))
       (eval (caddr install))))
 
-  ;; Compiles and loads a module of the given text (see crunch-module-text),
-  ;; or interprets it.  Returns (values kernels compiled?), kernels an
+  ;; Compiles and loads a linked module (see crunch-link-units), or
+  ;; interprets it.  Returns (values kernels compiled?), kernels an
   ;; alist from keys to procedures.
   ;;
   ;;   backend          'compiled (default) or 'interpreted
@@ -293,18 +504,18 @@
   ;;   on-failure       called with a message when compilation fails, before
   ;;                    the interpreter is used (default: a warning on the
   ;;                    current error port)
-  (define (crunch-compile-module text #!key (backend 'compiled)
+  (define (crunch-compile-module linked #!key (backend 'compiled)
                                  (cache-directory (ode-crunch-cache-directory))
                                  (csc (ode-crunch-csc))
                                  (on-failure #f))
-    (let* ((id (crunch-source-hash text))
-           (source (string-replace-all text crunch-id-placeholder id)))
+    (let ((id (linked-module-id linked))
+          (source (linked-module-text linked)))
       (if (eq? backend 'interpreted)
           (values (interpret-module source) #f)
           (receive (kernels msg)
               (load-module (or (and cache-directory (ensure-directory cache-directory))
                                (create-temporary-directory))
-                           id text source csc)
+                           id (linked-module-key linked) source csc)
             (if kernels
                 (values kernels #t)
                 (begin

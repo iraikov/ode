@@ -1,7 +1,7 @@
 ;;;; solver.scm
 ;;;;
-;;;; An initial value problem solver for y' = f(t, y) built from an
-;;;; explicit Runge-Kutta stepper (ode-erk), a step-size controller
+;;;; An initial value problem solver: a method (ode-method) bound to a
+;;;; problem y' = f(t, y) (ode-problem), with a step-size controller
 ;;;; (ode-control) and a vector space (ode-vspace).
 ;;;;
 ;;;; The interface follows CVODE/ARKODE so that other backends (the
@@ -86,7 +86,7 @@
   (import (scheme base) (chicken base) (chicken flonum) (chicken fixnum)
           (only (chicken sort) sort merge)
           srfi-1 srfi-4 yasos mathh
-          ode-vspace ode-tableau ode-erk ode-control ode-events)
+          ode-vspace ode-tableau ode-erk ode-control ode-events ode-problem ode-method)
 
   (define-predicate ode-solver?)
   (define-operation (solver-init! s t0 y0))
@@ -124,12 +124,8 @@
   (define (prev-float x) (nextafter x -inf.0))
   (define (next-float x) (nextafter x +inf.0))
 
-  ;; Build a solver for y' = f(t, y).
-  ;;   tab        an explicit tableau
-  ;;   rhs!       (lambda (t y ydot) ...) writes f(t, y) into ydot
-  ;;   n          dimension of y
+  ;; Build a solver for problem p (ode-problem) with method m (ode-method).
   ;;   rtol atol  relative and absolute tolerances
-  ;;   kernel     'fast (flonum kernel) or 'rcl (common-denominator kernel)
   ;;   vspace     vector space for y; an f64vector space of size n by default
   ;;   h0         first step size; estimated from f when #f
   ;;   hmax hmin  step size bounds (see Minimum step above)
@@ -137,14 +133,16 @@
   ;;   norm       'wrms or 'max error norm
   ;;   controller 'pi, 'i, or a controller object
   ;;   max-steps  bound on steps per call to solver-advance!
-  (define (make-ode-solver tab rhs! n #!key (rtol 1e-6) (atol 1e-9) (kernel 'fast)
+  (define (make-ode-solver m p #!key (rtol 1e-6) (atol 1e-9)
                            (vspace #f) (h0 #f) (hmax +inf.0) (hmin 0.0) (fixed-step #f)
                            (norm 'wrms) (controller 'pi) (max-steps 1000000))
-    (let* ((vs (or vspace (make-f64-vspace n)))
-           (st (case kernel
-                 ((fast) (make-erk-stepper tab vs))
-                 ((rcl) (make-rcl-stepper tab n))
-                 (else (error 'make-ode-solver "unknown kernel" kernel))))
+    (let* ((tab (method-tableau m))
+           (n (problem-dimension p))
+           (vs (or vspace (make-f64-vspace n)))
+           ;; the stepper first: for a CRUNCH problem it links the
+           ;; problem, which gives the compiled right-hand side
+           (st (method-stepper m p vspace: vs))
+           (rhs! (problem-rhs! p))
            (q (let ((pe (stepper-embedded-order st)))
                 (if pe (min pe (stepper-order st)) (stepper-order st))))
            (ctl (if (controller? controller)
@@ -214,7 +212,7 @@
                    (htry (if clipped (fp- bend t) htry)))
               (when (fp<= htry 0.0)
                 (error 'solver-advance! "step size underflow" t h))
-              (set! nfe (fx+ nfe (stepper-step! st rhs! t y htry ynew (and adaptive err))))
+              (set! nfe (fx+ nfe (stepper-step! st t y htry ynew (and adaptive err))))
               (let ((enorm (if adaptive (error-norm vs norm err y ynew w rtol atol) 0.0)))
                 (cond
                  ((and adaptive (fp> enorm 1.0) (fp> htry hmin))
@@ -268,7 +266,7 @@
         (if (fp>= tq tend)
             (eval-g! tend y gtmp)
             (begin
-              (set! nfe (fx+ nfe (stepper-dense! st rhs! (fp/ (fp- tq tprev) (fp- tend tprev))
+              (set! nfe (fx+ nfe (stepper-dense! st (fp/ (fp- tq tprev) (fp- tend tprev))
                                                  tprev (fp- tend tprev) yprev y ytmp)))
               (eval-g! tq ytmp gtmp))))
 
@@ -325,7 +323,7 @@
       (define (output-at! tr out)
         (if (fp>= tr tend)
             (vspace-copy! vs out y)
-            (set! nfe (fx+ nfe (stepper-dense! st rhs! (fp/ (fp- tr tprev) (fp- tend tprev))
+            (set! nfe (fx+ nfe (stepper-dense! st (fp/ (fp- tr tprev) (fp- tend tprev))
                                                tprev (fp- tend tprev) yprev y out)))))
 
       (object
@@ -387,7 +385,7 @@
                 ((fp<= tq tprev) (vspace-copy! vs out yprev))
                 ((fp>= tq tend) (vspace-copy! vs out y))
                 (else
-                 (set! nfe (fx+ nfe (stepper-dense! st rhs! (fp/ (fp- tq tprev) hh)
+                 (set! nfe (fx+ nfe (stepper-dense! st (fp/ (fp- tq tprev) hh)
                                                      tprev hh yprev y out)))))
           out))
 

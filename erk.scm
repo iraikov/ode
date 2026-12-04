@@ -9,6 +9,9 @@
 ;;;; err = h sum_i (b_i - bh_i) k_i.  It also evaluates the dense output
 ;;;; of the last step at any theta in [0, 1].
 ;;;;
+;;;; A stepper is made for one right-hand side f, (lambda (t y ydot) ...)
+;;;; writing f(t, y) into ydot, and evaluates only that f.
+;;;;
 ;;;; Steppers do not choose step sizes or decide acceptance; the solver
 ;;;; driver does that, and tells the stepper when a step was accepted, so
 ;;;; that a method with the first-same-as-last property (FSAL) can reuse
@@ -23,13 +26,13 @@
 ;;;;     solution and the error estimate are one linear combination over
 ;;;;     the nonzero coefficients (vspace-lincomb!), on any vector space.
 ;;;;
-;;;;   - make-rcl-stepper: reproduces, operation by operation, the
-;;;;     arithmetic of the continuous steppers in salt's sml-lib/rk/rk.sml
-;;;;     (common-denominator coefficient lists, sums accumulated from the
-;;;;     first nonzero term, scaling by h/d at the end, the dense output
-;;;;     summed from the last stage down), so that its results can be
-;;;;     compared with that implementation bit for bit.  It works on
-;;;;     f64vectors only.
+;;;;   - make-rcl-stepper: reproduces, the arithmetic of the
+;;;;   continuous steppers in the SML Runge-Kutta library of the salt egg
+;;;;   (sml-lib/rk/rk.sml) (common-denominator coefficient lists, sums accumulated from
+;;;;   the first nonzero term, scaling by h/d at the end, the dense
+;;;;   output summed from the last stage down), so that its results
+;;;;   can be compared with that implementation.  It works
+;;;;   on f64vectors only.
 ;;;;
 ;;;; Dense output uses the tableau's continuous extension when it has
 ;;;; one, and otherwise cubic Hermite interpolation between (y_n, f_n)
@@ -63,9 +66,9 @@
 
   ;; One step from (t, y) with step h: writes the new solution into ynew
   ;; and, if err is not #f and the method has an embedding, the error
-  ;; estimate into err.  rhs! is (lambda (t y ydot) ...), writing f(t, y)
-  ;; into ydot.  Returns the number of right-hand-side evaluations.
-  (define-operation (stepper-step! st rhs! t y h ynew err))
+  ;; estimate into err.  Returns the number of right-hand-side
+  ;; evaluations.
+  (define-operation (stepper-step! st t y h ynew err))
 
   ;; The last step was accepted: its last stage may be reused (FSAL).
   (define-operation (stepper-accept! st))
@@ -74,10 +77,10 @@
   (define-operation (stepper-invalidate! st))
 
   ;; Dense output of the last step taken: out := u(t0 + theta h), where
-  ;; the step went from (t0, y0) to y1 with size h.  rhs! is used only by
-  ;; the Hermite fallback of a non-FSAL method, to evaluate f at the end
-  ;; of the step once.  Returns the number of right-hand-side evaluations.
-  (define-operation (stepper-dense! st rhs! theta t0 h y0 y1 out))
+  ;; the step went from (t0, y0) to y1 with size h.  Only the Hermite
+  ;; fallback of a non-FSAL method evaluates f, once, at the end of the
+  ;; step.  Returns the number of right-hand-side evaluations.
+  (define-operation (stepper-dense! st theta t0 h y0 y1 out))
 
   ;; The first-stage derivative f(t, y) of the last step.
   (define-operation (stepper-k1 st))
@@ -121,8 +124,9 @@
   ;;;; General kernel
   ;;;; ------------------------------------------------------------
 
-  ;; Build a stepper for an explicit tableau over the vector space vs.
-  (define (make-erk-stepper tab vs)
+  ;; Build a stepper for an explicit tableau over the vector space vs,
+  ;; for the right-hand side rhs!.
+  (define (make-erk-stepper tab vs rhs!)
     (require-explicit 'make-erk-stepper tab)
     (let* ((f (tableau->f64 tab))
            (s (tableau-stages tab))
@@ -175,7 +179,7 @@
        ((stepper-vspace self) vs)
        ((stepper-k1 self) (vector-ref ks 0))
 
-       ((stepper-step! self rhs! t y h ynew err)
+       ((stepper-step! self t y h ynew err)
         (let ((nfe 0))
           (cond (fsal-pending
                  (vspace-copy! vs (vector-ref ks 0) (vector-ref ks (fx- s 1)))
@@ -203,7 +207,7 @@
         (set! k1-valid #f)
         (set! fsal-pending #f))
 
-       ((stepper-dense! self rhs! theta t0 h y0 y1 out)
+       ((stepper-dense! self theta t0 h y0 y1 out)
         (cond ((fp= theta 0.0) (vspace-copy! vs out y0) 0)
               ((and (fp= theta 1.0)) (vspace-copy! vs out y1) 0)
               (dense
@@ -211,13 +215,13 @@
                  (vspace-lincomb! vs out y0 h cs sts)
                  0))
               (else
-               (let ((nfe 0)
-                     (fend (cond (fsal (vector-ref ks (fx- s 1)))
-                                 (f1-valid f1)
-                                 (else (rhs! (fp+ t0 h) y1 f1)
-                                       (set! nfe 1)
-                                       (set! f1-valid #t)
-                                       f1))))
+               (let* ((nfe 0)
+                      (fend (cond (fsal (vector-ref ks (fx- s 1)))
+                                  (f1-valid f1)
+                                  (else (rhs! (fp+ t0 h) y1 f1)
+                                        (set! nfe 1)
+                                        (set! f1-valid #t)
+                                        f1))))
                  (let-values (((a0 a1 b0 b1) (hermite-coefficients theta)))
                    (vspace-lincomb! vs out #f 1.0 (f64vector a0 a1) (vector y0 y1))
                    (vspace-lincomb! vs out out h (f64vector b0 b1) (vector (vector-ref ks 0) fend)))
@@ -250,13 +254,14 @@
 
   (define (identity-index j) j)
 
-  ;; tab: an explicit tableau with dense output; n: dimension.
+  ;; tab: an explicit tableau with dense output; n: dimension; rhs!: the
+  ;; right-hand side.
   ;; stage-order: 'forward pairs a_ij with stage j, as the method
   ;; defines; 'reverse pairs row i of A with the stages taken in reverse
   ;; order (a_i1 with k_(i-1), a_i2 with k_(i-2), ...), reproducing
   ;; steppers that hold the stages computed so far newest first.  The
   ;; b-sum, error estimate and dense output always use stage order.
-  (define (make-rcl-stepper tab n #!key (stage-order 'forward))
+  (define (make-rcl-stepper tab n rhs! #!key (stage-order 'forward))
     (require-explicit 'make-rcl-stepper tab)
     (unless (memq stage-order '(forward reverse))
       (error 'make-rcl-stepper "stage-order must be 'forward or 'reverse" stage-order))
@@ -289,7 +294,7 @@
 
        ;; gen_ks + core3: every stage is evaluated (rk.sml does not reuse
        ;; the last stage), stage i at t + c_i*h with y + k_sum(a_i).
-       ((stepper-step! self rhs! t y h ynew err)
+       ((stepper-step! self t y h ynew err)
         (rhs! (fp+ t (fp* (f64vector-ref cs 0) h)) y (vector-ref ks 0))
         (do ((i 1 (fx+ i 1))) ((fx= i s))
           (let* ((row (vector-ref as i)) (d (car row)) (ns (cdr row)))
@@ -324,7 +329,7 @@
        ;; stage term is (h/d) * (bsum * k) (or (h/d) * k when bsum = 1,
        ;; skipped when bsum = 0); terms are summed from the last stage
        ;; down; out = y0 + sum.  theta <= 0 copies y0.
-       ((stepper-dense! self rhs! theta t0 h y0 y1 out)
+       ((stepper-dense! self theta t0 h y0 y1 out)
         (if (fp<= theta 0.0)
             (begin (vspace-copy! vs out y0) 0)
             (let* ((rows (vector-length ws))

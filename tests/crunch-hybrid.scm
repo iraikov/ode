@@ -1,17 +1,23 @@
 ;;;; tests/crunch-hybrid.scm
 ;;;;
-;;;; Tests for step-scheduler drivers compiled to CRUNCH
-;;;; (ode-crunch-hybrid): each runtime helper, compiled, equals its Scheme
-;;;; counterpart (ode-hybrid, ode-events) bit for bit; the compiled drivers
-;;;; of vdp, iaf and iafrefr reproduce the dynamics.sml trajectories and
-;;;; the Scheme driver's states; a resumed run equals one run.  Included
-;;;; from run.scm after hybrid.scm and stepper-codegen.scm.
+;;;; Tests for hybrid models written in CRUNCH and the step-scheduler
+;;;; drivers compiled for them (ode-crunch-hybrid): each runtime helper,
+;;;; compiled, equals its Scheme counterpart (ode-hybrid, ode-events) bit
+;;;; for bit; the compiled drivers of vdp, iaf and iafrefr reproduce the
+;;;; dynamics.sml trajectories and the Scheme driver's states; a resumed
+;;;; run equals one run; the Scheme drivers on a hybrid CRUNCH model (its
+;;;; compiled stepper and kernels) equal the compiled driver and the
+;;;; Scheme model.  Included from run.scm after hybrid.scm and
+;;;; stepper-codegen.scm.
 
 (test-group "CRUNCH runtime of the step-scheduler driver"
-  (define (P . parts) (string->symbol (apply string-append "h_" crunch-id-placeholder "_" parts)))
-  (define extra-args '((p . f64vector) (fld . f64vector) (d . f64vector) (r . s64vector)
-                       (ext . f64vector) (extev . f64vector)))
+  (define (P . parts) (string->symbol (apply string-append parts)))
+  ;; the order of the salt kernel arguments, and that of the runtime
+  ;; helpers (the context, then the discrete state and regime flags)
   (define extra '(p fld d r ext extev))
+  (define helper-extra '(p fld ext extev d r))
+  (define (salt-context)
+    (map (lambda (name) (list name 'f64vector (make-f64vector 0))) '(p fld ext extev)))
   ;; models in the kernel ABI of salt: y' = 1 with conditions t - p0 and
   ;; t - p1, and Van der Pol
   (define lin-rhs (P "lin_rhs")) (define lin-cond (P "lin_cond")) (define vdp-rhs (P "vdp_rhs"))
@@ -29,22 +35,19 @@
           (f64vector-set! dy 0 (f64vector-ref y 1))
           (f64vector-set! dy 1 (- (* (- 1.0 (* (f64vector-ref y 0) (f64vector-ref y 0))) (f64vector-ref y 1))
                                   (f64vector-ref y 0)))))))
-  (define (stepper-of rhs prefix)
-    (receive (forms install)
-        (tableau->crunch dopri5 kernel: 'rcl prefix: prefix
-                         rhs-call: (lambda (tv y out) `(,rhs ,tv ,y ,@extra ,out))
-                         extra-args: extra-args)
-      (cons forms install)))
-  (define lin-st (stepper-of lin-rhs (string-append "h_" crunch-id-placeholder "_lin")))
-  (define vdp-st (stepper-of vdp-rhs (string-append "h_" crunch-id-placeholder "_vdp")))
+  (define model-unit (make-crunch-unit 'h_model model-forms))
+  (define (M name) (unit-ref model-unit name))
+  (define method (erk-method dopri5 kernel: 'rcl))
+  (define lin-problem
+    (make-crunch-problem n: 1 unit: model-unit rhs: '(lin_rhs time: tv state: y disc: d regime: r out: dy)
+                         kernels: '((cond lin_cond time: tv state: y thresholds: c disc: d regime: r out: cout))
+                         context: (salt-context)))
+  (define vdp-problem
+    (make-crunch-problem n: 2 unit: model-unit rhs: '(vdp_rhs time: tv state: y disc: d regime: r out: dy)
+                         context: (salt-context)))
+  (define-values (lin-rt lin-units) (crunch-hybrid-runtime "h_rl" method lin-problem))
+  (define-values (vdp-rt vdp-units) (crunch-hybrid-runtime "h_rv" method vdp-problem))
   (define ks (map (lambda (i) (string->symbol (string-append "k_" (number->string i)))) (iota 7)))
-  (define-values (lin-rt lin-rt-forms)
-    (crunch-hybrid-runtime (string-append "h_" crunch-id-placeholder "_rl")
-                           stepper: (cdr lin-st) stages: 7
-                           cond-call: (lambda (tv y e d r out) `(,lin-cond ,tv ,y ,e p fld ,d ,r ext extev ,out))))
-  (define-values (vdp-rt vdp-rt-forms)
-    (crunch-hybrid-runtime (string-append "h_" crunch-id-placeholder "_rv")
-                           stepper: (cdr vdp-st) stages: 7))
   (define (rt names k) (cdr (assq k names)))
   ;; wrappers taking every scalar in a vector
   (define wrapper-forms
@@ -55,26 +58,26 @@
         (,(rt vdp-rt 'update-event) C (s64vector-ref iv 0) (s64vector-ref iv 1) ev ev2))
       (define (,(P "tw_adapt") RI C y yout err ,@ks ytmp tvs sc esc ,@extra hv iv out)
         (f64vector-set! out 0
-                        (,(rt vdp-rt 'adapt) RI C y yout err ,@ks ytmp tvs sc esc ,@extra
+                        (,(rt vdp-rt 'adapt) RI C y yout err ,@ks ytmp tvs sc esc ,@helper-extra
                                              (f64vector-ref hv 0) (f64vector-ref hv 1)
                                              (s64vector-ref iv 0) (s64vector-ref iv 1) (s64vector-ref iv 2)
                                              (f64vector-ref hv 2) (f64vector-ref hv 3) (f64vector-ref hv 4))))
       (define (,(P "tw_detect") R RI sv y e y2 e2 iv yi ,@ks dsc et tv ,@extra)
         (,(rt lin-rt 'detect) R RI (f64vector-ref sv 0) (f64vector-ref sv 1) (f64vector-ref sv 2) y e
                               (f64vector-ref sv 3) (f64vector-ref sv 4) y2 e2 (s64vector-ref iv 0)
-                              yi ,@ks dsc et tv ,@extra))
+                              yi ,@ks dsc et tv ,@helper-extra))
       (define (,(P "tw_subtract") H RI hv iv)
         (s64vector-set! iv 2 (,(rt vdp-rt 'hs-subtract) H RI (s64vector-ref iv 0) (f64vector-ref hv 0)
                                                         (s64vector-ref iv 1))))))
-  (define text
-    (crunch-module-text
-     (append model-forms (car lin-st) (car vdp-st) lin-rt-forms vdp-rt-forms wrapper-forms)
-     `((controller . ,(P "tw_controller")) (update . ,(P "tw_update")) (adapt . ,(P "tw_adapt"))
-       (detect . ,(P "tw_detect")) (subtract . ,(P "tw_subtract")) (fixthr . ,(rt vdp-rt 'fixthr))
-       (lin-step . ,(cdr (assq 'step (cdr lin-st)))) (lin-dense . ,(cdr (assq 'dense (cdr lin-st))))
-       (lin-cond . ,lin-cond)
-       (vdp-step . ,(cdr (assq 'step (cdr vdp-st)))) (vdp-dense . ,(cdr (assq 'dense (cdr vdp-st))))
-       (vdp-salt-error . ,(cdr (assq 'salt-error (cdr vdp-st)))))))
+  (define wrapper-unit (make-crunch-unit 'h_wrap wrapper-forms))
+  (define (W name) (unit-ref wrapper-unit (P name)))
+  (define install
+    `((controller . ,(W "tw_controller")) (update . ,(W "tw_update")) (adapt . ,(W "tw_adapt"))
+      (detect . ,(W "tw_detect")) (subtract . ,(W "tw_subtract")) (fixthr . ,(rt vdp-rt 'fixthr))
+      (lin-step . ,(rt lin-rt 'step)) (lin-dense . ,(rt lin-rt 'dense))
+      (lin-cond . ,(M 'lin_cond))
+      (vdp-step . ,(rt vdp-rt 'step)) (vdp-dense . ,(rt vdp-rt 'dense))
+      (vdp-salt-error . ,(rt vdp-rt 'salt-error))))
   (define cache (create-temporary-directory))
 
   (define (same? a b)
@@ -88,7 +91,10 @@
   (define (slot->list C s) (map (lambda (j) (f64vector-ref C (+ (* s 5) j))) (iota 5)))
   (define (put-ctl! C s st) (for-each (lambda (j v) (f64vector-set! C (+ (* s 5) j) v)) (iota 5) (ctl->list st)))
 
-  (receive (K compiled?) (crunch-compile-module text cache-directory: cache)
+  (let* ((K #f)
+         (compiled? (crunch-link (list lin-problem vdp-problem) cache-directory: cache
+                                 more: (list (list (append lin-units vdp-units (list wrapper-unit)) install
+                                                   (lambda (installed) (set! K installed)))))))
     (define (k name) (cdr (assq name K)))
     (test-assert "the runtime compiles" compiled?)
 
@@ -142,8 +148,8 @@
            (st (make-crunch-stepper dopri5 `((step . ,(k 'vdp-step)) (dense . ,(k 'vdp-dense))
                                              (salt-error . ,(k 'vdp-salt-error)))
                                     2 kernel: 'rcl extra: (lambda () (list p p e0 r0 p p))))
-           (m (make-hybrid-model n: 2 rhs!: (lambda (t y d r yd) #f)))
-           (eng (make-salt-engine m dopri5 stepper: st))
+           (m (make-hybrid-model n: 2 rhs: (lambda (t y d r yd) #f)))
+           (eng (make-salt-engine m #f stepper: st))
            (adapt (cdr (assq 'adapt-step! (engine-prims eng)))))
       (for-each
        (lambda (y0 h0)
@@ -204,9 +210,7 @@
   (delete-directory cache #t))
 
 (test-group "step-scheduler driver compiled to CRUNCH"
-  (define (P . parts) (string->symbol (apply string-append "d_" crunch-id-placeholder "_" parts)))
-  (define extra-args '((p . f64vector) (fld . f64vector) (d . f64vector) (r . s64vector)
-                       (ext . f64vector) (extev . f64vector)))
+  (define (P . parts) (string->symbol (apply string-append parts)))
   (define kt '(f64vector f64vector f64vector f64vector f64vector s64vector f64vector f64vector))
   (define gte (P "gte"))
   ;; vdp, iaf and iafrefr of tests/hybrid.scm in the kernel ABI of salt,
@@ -255,45 +259,40 @@
         (let ((c0 (,gte (f64vector-ref e 0) 0.0)) (c1 (,gte (f64vector-ref e 1) 0.0)))
           (s64vector-set! out 0 (if c0 0 (if c1 1 (s64vector-ref r 0))))
           (s64vector-set! out 1 (if c0 1 (if c1 0 (s64vector-ref r 1))))))))
-  (define (call k) (lambda (tv y e d r out) `(,(P k) ,tv ,y ,e p fld ,d ,r ext extev ,out)))
-  ;; (name rhs scheduler cond pos neg dsc regime)
-  (define specs
-    `((vdp "vdp_rhs" ,(make-flat-step-scheduler) #f #f #f #f #f)
-      (iaf "iaf_rhs" ,(make-phase-cycle-scheduler) "iaf_cond" "iaf_pos" "copy_neg" #f #f)
-      (iafrefr "refr_rhs" ,(make-phase-cycle-scheduler has-regime?: #t) "refr_cond" "iaf_pos" "copy_neg"
-               "refr_dsc" "refr_regime")))
-  (define parts
-    (map (lambda (spec)
-           (match spec
-             ((name rhs sch cnd pos neg dsc reg)
-              (let ((prefix (string-append "d_" crunch-id-placeholder "_" (symbol->string name))))
-                (receive (st-forms st-names)
-                    (tableau->crunch dopri5 kernel: 'rcl prefix: prefix
-                                     rhs-call: (lambda (tv y out) `(,(P rhs) ,tv ,y p fld d r ext extev ,out))
-                                     extra-args: extra-args)
-                  (receive (run forms)
-                      (step-scheduler->crunch sch prefix stepper: st-names stages: 7
-                                              cond-call: (and cnd (call cnd)) pos-call: (and pos (call pos))
-                                              neg-call: (and neg (call neg))
-                                              dsc-call: (and dsc (lambda (tv y e d out) `(,(P dsc) ,tv ,y ,e ,d p fld ,out)))
-                                              regime-call: (and reg (lambda (e r out) `(,(P reg) ,e ,r ,out))))
-                    (list name (append st-forms forms) run)))))))
-         specs))
-  (define text (crunch-module-text (append model-forms (append-map cadr parts))
-                                   (map (lambda (part) (cons (car part) (caddr part))) parts)))
+  (define model-unit (make-crunch-unit 'd_model model-forms))
+  (define method (erk-method dopri5 kernel: 'rcl))
+  (define (salt-context)
+    (map (lambda (name) (list name 'f64vector (make-f64vector 0))) '(p fld ext extev)))
+  (define (resp name) `(,name time: tv state: y thresholds: e disc: d regime: r out: out))
+  ;; the three models, as new model objects
+  (define (models)
+    `((vdp . ,(make-crunch-hybrid-model
+               n: 2 unit: model-unit rhs: '(vdp_rhs time: tv state: y disc: d regime: r out: dy)
+               context: (salt-context)))
+      (iaf . ,(make-crunch-hybrid-model
+               n: 1 nev: 1 unit: model-unit rhs: '(iaf_rhs time: tv state: y disc: d regime: r out: dy)
+               cond: (resp 'iaf_cond) pos: (resp 'iaf_pos) neg: (resp 'copy_neg)
+               context: (salt-context)))
+      (iafrefr . ,(make-crunch-hybrid-model
+                   n: 1 nev: 2 nd: 1 nr: 2 unit: model-unit
+                   rhs: '(refr_rhs time: tv state: y disc: d regime: r out: dy)
+                   cond: (resp 'refr_cond) pos: (resp 'iaf_pos) neg: (resp 'copy_neg)
+                   dsc: '(refr_dsc time: tv state: y thresholds: e disc: d out: out)
+                   regime: '(refr_regime thresholds: e regime: r out: out)
+                   context: (salt-context)))))
+  (define compiled-models (models))
   (define cache (create-temporary-directory))
-  ;; (model n nev nd nr y0 e0 d0 r0 scheme-model)
+  ;; (model y0 e0 d0 r0 scheme-model)
   (define setups
-    (list (list 'vdp 2 0 0 0 (f64vector -0.25 1.0) #f #f #f vdp-model)
-          (list 'iaf 1 1 0 0 (f64vector -65.0) (f64vector -inf.0) #f #f iaf-model)
-          (list 'iafrefr 1 2 1 2 (f64vector -65.0) (f64vector -inf.0 -inf.0) (f64vector 0.0) (vector #t #f)
+    (list (list 'vdp (f64vector -0.25 1.0) #f #f #f vdp-model)
+          (list 'iaf (f64vector -65.0) (f64vector -inf.0) #f #f iaf-model)
+          (list 'iafrefr (f64vector -65.0) (f64vector -inf.0 -inf.0) (f64vector 0.0) (vector #t #f)
                 iafrefr-model)))
-  (define (context K setup capacity)
+  (define (context ms setup capacity)
     (match setup
-      ((name n nev nd nr y0 e0 d0 r0 m)
+      ((name y0 e0 d0 r0 m)
        (crunch-hybrid-context-reset!
-        (make-crunch-hybrid-context (cdr (assq name K)) n nev: nev nd: nd nr: nr stages: 7
-                                    phase-cycle?: (not (eq? name 'vdp)) capacity: capacity)
+        (make-crunch-hybrid-context (cdr (assq name ms)) method capacity: capacity)
         0.0 y0 0.001 e0: e0 d0: d0 r0: r0))))
   (define (rows ctx count) (map (lambda (k) (crunch-hybrid-record ctx k)) (iota count)))
   ;; a record in the oracle's line format
@@ -313,7 +312,9 @@
                (print "    got      " (car bs)))
              (loop (cdr as) (cdr bs) (+ k 1) (+ bad 1))))))
 
-  (receive (K compiled?) (crunch-compile-module text cache-directory: cache)
+  (let ((compiled? (crunch-hybrid-link (map (lambda (m) (cons (cdr m) method)) compiled-models)
+                                       cache-directory: cache))
+        (K compiled-models))
     (test-assert "the drivers compile" compiled?)
     (for-each
      (lambda (setup)
@@ -326,10 +327,10 @@
          (test (format "~a: compiled driver reproduces dynamics.sml" name)
                0 (count-mismatches lines (map record->line ours)))
          ;; the Scheme driver: time compensation and controller states too
-         (let-values (((step sch) (make-hybrid-integral (list-ref setup 9) tab: dopri5)))
-           (let loop ((st (step (make-hybrid-state (list-ref setup 9) sch 0.0 (list-ref setup 5) 0.001
-                                                   e0: (list-ref setup 6) d0: (list-ref setup 7)
-                                                   r0: (list-ref setup 8))))
+         (let-values (((step sch) (make-hybrid-integral (list-ref setup 5) method: method)))
+           (let loop ((st (step (make-hybrid-state (list-ref setup 5) sch 0.0 (list-ref setup 1) 0.001
+                                                   e0: (list-ref setup 2) d0: (list-ref setup 3)
+                                                   r0: (list-ref setup 4))))
                       (ours ours) (bad 0))
              (if (null? ours)
                  (test (format "~a: compiled driver equals the Scheme driver (cx, controller)" name) 0 bad)
@@ -352,8 +353,39 @@
       (test-assert "resumed run stopped near the given time" (< 0 (length first) 2000))
       (test "a resumed run equals one run" 0 (count-mismatches whole (append first rest))))
 
+    ;; the Scheme drivers on a hybrid CRUNCH model: its compiled stepper
+    ;; and kernels give the compiled driver's states, and hybrid-solve
+    ;; gives the events of the Scheme model
+    (for-each
+     (lambda (setup)
+       (match setup
+         ((name y0 e0 d0 r0 sm)
+          (let* ((cm (cdr (assq name K)))
+                 (want (let ((ctx (context K setup 64)))
+                         (map (lambda (rc) (list (car rc) (cadr rc) (list-ref rc 4)))
+                              (rows ctx (crunch-hybrid-run! ctx +inf.0 max-steps: 300))))))
+            (let-values (((step sch) (make-hybrid-integral cm method: method)))
+              (let loop ((st (step (make-hybrid-state cm sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0)))
+                         (want want) (bad 0))
+                (if (null? want)
+                    (test (format "~a: the Scheme driver on the CRUNCH model equals the compiled driver" name)
+                          0 bad)
+                    (let* ((c (hybrid-state-ref sch st 'cst))
+                           (got (list (hybrid-state-ref sch st 'x) (hybrid-state-ref sch st 'cx)
+                                      (list (controller-state-h c) (controller-state-cst c) (controller-state-r c)
+                                            (controller-state-tevent c) (controller-state-accepted? c)))))
+                      (loop (step st) (cdr want) (if (equal? (car want) got) bad (+ bad 1)))))))
+            (unless (eq? name 'vdp)
+              (let-values (((ys ds rs events) (hybrid-solve sm (erk-method dopri5) 0.0 y0 60.0 d0: d0 r0: r0))
+                           ((yc dc rc eventc) (hybrid-solve cm (erk-method dopri5) 0.0 y0 60.0 d0: d0 r0: r0)))
+                (test (format "~a: hybrid-solve on the CRUNCH model equals the Scheme model" name)
+                      (list (f64vector->list ys) events) (list (f64vector->list yc) eventc))))))))
+     setups)
+
     ;; the interpreted module computes the same
-    (receive (KI c2) (crunch-compile-module text backend: 'interpreted)
+    (let ((KI (models)))
+      (test-assert "interpreted, not compiled"
+                   (not (crunch-hybrid-link (list (cons (cdr (assq 'iafrefr KI)) method)) backend: 'interpreted)))
       (let* ((setup (caddr setups))
              (a (context K setup 64)) (b (context KI setup 64))
              (ra (rows a (crunch-hybrid-run! a +inf.0 max-steps: 300)))

@@ -3,15 +3,16 @@
 ;;;; Tests for the explicit solver core: vector space, steppers, dense
 ;;;; output, step control and the solver driver.  Included from run.scm.
 
-(import (chicken flonum) (chicken number-vector) ode-vspace ode-erk ode-control ode-solver)
+(import (chicken flonum) (chicken number-vector) ode-vspace ode-erk ode-control ode-problem ode-method
+        ode-solver)
 
 ;;;; Test problems -------------------------------------------------
 
 ;; y' = -y
-(define (decay! t y yd) (f64vector-set! yd 0 (fpneg (f64vector-ref y 0))))
+(define (decay t y yd) (f64vector-set! yd 0 (fpneg (f64vector-ref y 0))))
 
 ;; harmonic oscillator: y0' = y1, y1' = -y0; exact (cos t, -sin t)
-(define (osc! t y yd)
+(define (osc t y yd)
   (f64vector-set! yd 0 (f64vector-ref y 1))
   (f64vector-set! yd 1 (fpneg (f64vector-ref y 0))))
 
@@ -24,7 +25,7 @@
 
 ;; Restricted three-body problem (Arenstorf orbit), Hairer-Norsett-Wanner I, II.0
 (define arenstorf-mu 0.012277471)
-(define (arenstorf! t y yd)
+(define (arenstorf t y yd)
   (let* ((mu arenstorf-mu) (mup (- 1.0 mu))
          (y1 (f64vector-ref y 0)) (y2 (f64vector-ref y 1))
          (y1d (f64vector-ref y 2)) (y2d (f64vector-ref y 3))
@@ -42,7 +43,7 @@
 
 ;; Global error at t = 1 of the oscillator with fixed step h.
 (define (osc-error tab h)
-  (let ((s (make-ode-solver tab osc! 2 fixed-step: h)) (o (make-f64vector 2)))
+  (let ((s (make-ode-solver (erk-method tab) (make-ode-problem n: 2 rhs: osc) fixed-step: h)) (o (make-f64vector 2)))
     (solver-init! s 0.0 (f64vector 1.0 0.0))
     (solver-advance! s 1.0 o)
     (max-diff o (osc-exact 1.0))))
@@ -50,7 +51,7 @@
 ;; Largest dense-output error over one step of size h from the exact
 ;; state at t0 = 0.3 (theta on a grid of 50 points).
 (define (dense-local-error tab h)
-  (let ((s (make-ode-solver tab osc! 2 fixed-step: h)) (o (make-f64vector 2)) (u (make-f64vector 2)))
+  (let ((s (make-ode-solver (erk-method tab) (make-ode-problem n: 2 rhs: osc) fixed-step: h)) (o (make-f64vector 2)) (u (make-f64vector 2)))
     (solver-init! s 0.3 (osc-exact 0.3))
     (solver-advance! s 0.0 o 'one-step)
     (let loop ((i 1) (m 0.0))
@@ -101,7 +102,7 @@
 ;;;; Adaptive stepping ---------------------------------------------
 (test-group "adaptive stepping"
   (define (arenstorf-error rtol)
-    (let ((s (make-ode-solver dopri5 arenstorf! 4 rtol: rtol atol: rtol)) (o (make-f64vector 4)))
+    (let ((s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 4 rhs: arenstorf) rtol: rtol atol: rtol)) (o (make-f64vector 4)))
       (solver-init! s 0.0 arenstorf-y0)
       (solver-advance! s arenstorf-period o)
       (values (max-diff o arenstorf-y0) (solver-statistics s))))
@@ -113,7 +114,7 @@
                  (> (cdr (assq 'steps st10)) (cdr (assq 'steps st7)))))
   ;; FSAL: after the first step, each attempted DOPRI5 step costs 6
   ;; evaluations; the start costs 2 (initial step size) + 1 (first stage).
-  (let ((s (make-ode-solver dopri5 arenstorf! 4 rtol: 1e-8 atol: 1e-8)) (o (make-f64vector 4)))
+  (let ((s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 4 rhs: arenstorf) rtol: 1e-8 atol: 1e-8)) (o (make-f64vector 4)))
     (solver-init! s 0.0 arenstorf-y0)
     (solver-advance! s 5.0 o)
     (let* ((st (solver-statistics s))
@@ -122,7 +123,7 @@
   ;; Every explicit embedded pair runs adaptively on the oscillator.
   (for-each
    (lambda (tab)
-     (let ((s (make-ode-solver tab osc! 2 rtol: 1e-8 atol: 1e-10)) (o (make-f64vector 2)))
+     (let ((s (make-ode-solver (erk-method tab) (make-ode-problem n: 2 rhs: osc) rtol: 1e-8 atol: 1e-10)) (o (make-f64vector 2)))
        (solver-init! s 0.0 (f64vector 1.0 0.0))
        (solver-advance! s 10.0 o)
        (test-assert (format "~a adaptive: error ~a" (tableau-name tab) (max-diff o (osc-exact 10.0)))
@@ -133,12 +134,12 @@
 (test-group "scheduled jump and step times"
   ;; y' = -y + u(t), u = 0 before 1.234 and 1 after; right-continuous.
   (define tj 1.234)
-  (define (step-input! t y yd)
+  (define (step-input t y yd)
     (f64vector-set! yd 0 (+ (- (f64vector-ref y 0)) (if (>= t tj) 1.0 0.0))))
   (define (exact t)
     (if (< t tj) (exp (- t)) (+ 1.0 (* (- (exp (- tj)) 1.0) (exp (- (- t tj)))))))
   (define (run schedule?)
-    (let ((s (make-ode-solver dopri5 step-input! 1 rtol: 1e-10 atol: 1e-12)) (o (make-f64vector 1)))
+    (let ((s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 1 rhs: step-input) rtol: 1e-10 atol: 1e-12)) (o (make-f64vector 1)))
       (when schedule? (solver-add-jump-times! s (list tj)))
       (solver-init! s 0.0 (f64vector 1.0))
       (solver-advance! s 3.0 o)
@@ -152,14 +153,14 @@
                  (< (+ (cdr (assq 'steps st1)) (cdr (assq 'rejected st1)))
                     (+ (cdr (assq 'steps st0)) (cdr (assq 'rejected st0))))))
   ;; Output requested at the jump time itself gives the left limit.
-  (let ((s (make-ode-solver dopri5 step-input! 1 rtol: 1e-10 atol: 1e-12)) (o (make-f64vector 1)))
+  (let ((s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 1 rhs: step-input) rtol: 1e-10 atol: 1e-12)) (o (make-f64vector 1)))
     (solver-add-jump-times! s (list tj))
     (solver-init! s 0.0 (f64vector 1.0))
     (solver-advance! s tj o)
     (test-assert "y(jump time) is the left limit" (< (abs (- (f64vector-ref o 0) (exp (- tj)))) 1e-10)))
   ;; Step times are landed on exactly.
   (let* ((grid (map (lambda (i) (* 0.37 i)) (iota 10 1)))
-         (s (make-ode-solver dopri5 osc! 2 rtol: 1e-6 atol: 1e-9))
+         (s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 2 rhs: osc) rtol: 1e-6 atol: 1e-9))
          (o (make-f64vector 2)))
     (solver-add-step-times! s grid)
     (solver-init! s 0.0 (f64vector 1.0 0.0))
@@ -169,7 +170,7 @@
           (test "every step time is a step end" '()
                 (remove (lambda (g) (memv g ts)) (map exact->inexact grid))))))
   ;; A stop time is never passed.
-  (let ((s (make-ode-solver dopri5 osc! 2)) (o (make-f64vector 2)))
+  (let ((s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 2 rhs: osc))) (o (make-f64vector 2)))
     (solver-set-stop-time! s 2.5)
     (solver-init! s 0.0 (f64vector 1.0 0.0))
     (let loop () (when (< (solver-t s) 2.5) (solver-advance! s 2.5 o 'one-step) (loop)))
@@ -179,8 +180,8 @@
 (test-group "fast and rcl kernels agree"
   (for-each
    (lambda (tab)
-     (let ((a (make-ode-solver tab osc! 2 fixed-step: 0.05))
-           (b (make-ode-solver tab osc! 2 fixed-step: 0.05 kernel: 'rcl))
+     (let ((a (make-ode-solver (erk-method tab) (make-ode-problem n: 2 rhs: osc) fixed-step: 0.05))
+           (b (make-ode-solver (erk-method tab kernel: 'rcl) (make-ode-problem n: 2 rhs: osc) fixed-step: 0.05))
            (oa (make-f64vector 2)) (ob (make-f64vector 2)))
        (solver-init! a 0.0 (f64vector 1.0 0.0))
        (solver-init! b 0.0 (f64vector 1.0 0.0))
@@ -202,7 +203,7 @@
   ;; Same right-hand side, written with the same operation order as the
   ;; SML oracle: mu * (1 - y0*y0) * y1 - y0.
   (define mu 1.0)
-  (define (vdp! t y yd)
+  (define (vdp t y yd)
     (let ((y0 (f64vector-ref y 0)) (y1 (f64vector-ref y 1)))
       (f64vector-set! yd 0 y1)
       (f64vector-set! yd 1 (fp- (fp* (fp* mu (fp- 1.0 (fp* y0 y0))) y1) y0))))
@@ -213,8 +214,8 @@
             (h (bits->flonum (car (field entry 'h))))
             (abstol (bits->flonum (car (field entry 'abstol))))
             (reltol (bits->flonum (car (field entry 'reltol))))
-            (st (make-rcl-stepper (catalog-ref name) 2))
-            (rev (make-rcl-stepper (catalog-ref name) 2 stage-order: 'reverse))
+            (st (make-rcl-stepper (catalog-ref name) 2 vdp))
+            (rev (make-rcl-stepper (catalog-ref name) 2 vdp stage-order: 'reverse))
             (y (list->f64vector (map bits->flonum (field entry 'y0))))
             (yn (make-f64vector 2)) (err (make-f64vector 2)) (u (make-f64vector 2))
             (mismatches 0) (count 0))
@@ -225,7 +226,7 @@
        (let loop ((rows (field entry 'steps)) (t 0.0))
          (unless (null? rows)
            (let ((row (map bits->flonum (car rows))))
-             (stepper-step! st vdp! t y h yn err)
+             (stepper-step! st t y h yn err)
              (stepper-salt-error! st err abstol reltol)
              (check! (list-ref row 0) t)
              (check! (list-ref row 1) (f64vector-ref yn 0))
@@ -233,7 +234,7 @@
              (check! (list-ref row 3) (f64vector-ref err 0))
              (check! (list-ref row 4) (f64vector-ref err 1))
              (for-each (lambda (theta k)
-                         (stepper-dense! st vdp! theta t h y yn u)
+                         (stepper-dense! st theta t h y yn u)
                          (check! (list-ref row k) (f64vector-ref u 0))
                          (check! (list-ref row (+ k 1)) (f64vector-ref u 1)))
                        '(0.25 0.5 0.75) '(5 7 9))
@@ -242,7 +243,7 @@
              (loop (cdr rows) (fp+ t h)))))
        (test (format "~a: 0 of ~a values differ" name count) 0 (+ mismatches 0))
        (let ((y0 (list->f64vector (map bits->flonum (field entry 'y0)))) (yf (make-f64vector 2)))
-         (stepper-step! rev vdp! 0.0 y0 h yf #f)
+         (stepper-step! rev 0.0 y0 h yf #f)
          (test-assert (format "~a: stage-order 'reverse differs from the trace" name)
                       (not (fp= (f64vector-ref yf 0)
                                 (bits->flonum (list-ref (car (field entry 'steps)) 1))))))))
@@ -252,7 +253,7 @@
 ;; ARKODE's ERKStep, given the same Butcher table and fixed step, forms
 ;; its sums in a different order, so agreement is to rounding error.
 (test-group "fast kernel agrees with ARKODE (same tableau, fixed step)"
-  (define (vdp! t y yd)
+  (define (vdp t y yd)
     (let ((y0 (f64vector-ref y 0)) (y1 (f64vector-ref y 1)))
       (f64vector-set! yd 0 y1)
       (f64vector-set! yd 1 (fp- (fp* (fp* 1.0 (fp- 1.0 (fp* y0 y0))) y1) y0))))
@@ -261,7 +262,7 @@
      (let* ((name (car (cdr (assq 'name entry))))
             (h (bits->flonum (cadr (assq 'h entry))))
             (outputs (map (lambda (row) (map bits->flonum row)) (cdr (assq 'outputs entry))))
-            (s (make-ode-solver (catalog-ref name) vdp! 2 fixed-step: h))
+            (s (make-ode-solver (erk-method (catalog-ref name)) (make-ode-problem n: 2 rhs: vdp) fixed-step: h))
             (o (make-f64vector 2)))
        (solver-add-step-times! s (map car outputs))
        (solver-init! s 0.0 (f64vector 2.0 0.0))
@@ -273,3 +274,20 @@
          (test-assert (format "~a: max |ode - ARKODE| over t in [0, 10] = ~a" name worst)
                       (< worst 1e-11)))))
    (read-all (data-file "arkode-vdp-fixed.scm"))))
+
+(test-group "methods and problems"
+  (test-assert "an implicit tableau is not an explicit method" (raises? (lambda () (erk-method gauss2))))
+  (test-assert "the 'rcl kernel needs dense output" (raises? (lambda () (erk-method rk4 kernel: 'rcl))))
+  (test-assert "an unknown kernel is an error" (raises? (lambda () (erk-method rk4 kernel: 'slow))))
+  (test "the method's tableau and kernel" '(dopri5 rcl)
+        (let ((m (erk-method dopri5 kernel: 'rcl))) (list (method-name m) (method-kernel m))))
+  (test-assert "a problem needs a dimension" (raises? (lambda () (make-ode-problem rhs: osc))))
+  (test-assert "a problem needs a procedure" (raises? (lambda () (make-ode-problem n: 2 rhs: 'osc))))
+  (let ((p (make-ode-problem n: 2 rhs: osc)))
+    (test "a Scheme problem's dimension" 2 (problem-dimension p))
+    (test "a Scheme problem has no CRUNCH form" #f (problem-crunch p))
+    (test "a Scheme problem has no context" '() (problem-context p))
+    ;; the bound stepper evaluates the problem's right-hand side
+    (let ((st (method-stepper (erk-method euler) p)) (y1 (make-f64vector 2)))
+      (stepper-step! st 0.0 (f64vector 1.0 0.0) 0.5 y1 #f)
+      (test "a bound stepper steps with the problem's rhs" '(1.0 -0.5) (f64vector->list y1)))))

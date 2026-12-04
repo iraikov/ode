@@ -1,37 +1,44 @@
 # ode
 
 Solvers for ordinary differential equations (ODEs) and hybrid systems
-(ODEs whose state jumps when a threshold condition crosses zero), built
-from Runge-Kutta methods described as data.
+(ODEs whose state jumps when a threshold condition crosses zero),
+constructed from Runge-Kutta methods described as Butcher tableaus.
 
 ## Overview
 
-- **Methods as data.** A Runge-Kutta method is a Butcher tableau with
+- **Declarative specifications.** A Runge-Kutta method is represented by a Butcher tableau with
   exact coefficients (rationals, or surds a + b sqrt k). Each tableau
-  in the catalog is checked when it loads: row sums, order conditions,
+  in the catalog is checked when it is parsed: row sums, order conditions,
   and the order of its embedded and dense-output formulas.
-- **Explicit steppers and a solver.** Steppers are built from any
-  explicit tableau. The solver adds step-size control, dense output,
-  scheduled times (discontinuities and output points) and event
-  location. Its interface follows CVODE/ARKODE.
+  A *surd* here is a number a + b sqrt k such that a and b are rational
+  numbers, b is not zero, and k is a square-free integer greater than
+  one, so that sqrt k is irrational. Gauss, Radau and Lobatto methods
+  need such coefficients (with sqrt 3, sqrt 6, sqrt 15 and so on).
+  The surds in one computation share the same k, so sums, products and
+  quotients stay exact.
+- **Methods, problems and solvers.** A method is constructed from a tableau;
+  a problem contains the model alone (its dimension and right-hand side);
+  a solver binds a method to a problem. The solver adds step-size control,
+  dense output, scheduled times (discontinuities and output points) and event location.
+  Its interface follows CVODE/ARKODE conventions.
 - **Hybrid systems.** The integration cycle of a hybrid system
   (trial step, event classification, response, a probe step past the
-  event) is a small intermediate representation, the *step scheduler*.
+  event) is a small intermediate representation, termed the *step scheduler*.
   It can be run in Scheme, or compiled with the model and the stepper
-  into one native routine. Both reproduce the event semantics of the
-  salt modeling language's SML runtime bit for bit.
-- **Generated native code.** Steppers and step schedulers can be
-  generated as CRUNCH code (the crunch egg's statically typed Scheme
-  subset), compiled to C and loaded into the running process. A
-  generated stepper computes the same values as its Scheme counterpart
-  bit for bit.
+  into one native routine. 
+- **Generated native code.** A model can be written in CRUNCH (the
+  crunch egg's statically typed Scheme subset), its kernels described
+  by the roles of their parameters. Steppers and step schedulers are
+  then generated for it, compiled to C with the model and loaded into
+  the running process. A generated stepper computes the same values as
+  its Scheme counterpart.
 
 Implicit methods appear in the catalog (Gauss, Radau IIA, Lobatto IIIC,
 SDIRK), but solvers for them are not implemented yet.
 
 ## Requirements
 
-- CHICKEN 6 (this egg does not support CHICKEN 5).
+- CHICKEN 6
 - Eggs: srfi-1, srfi-4, srfi-69, datatype, matchable, yasos, mathh,
   and crunch (version 0.9996 or later).
 - A C compiler, for the compiled code paths. When compiling fails, the
@@ -53,33 +60,47 @@ or, from a checkout, `chicken-install` in this directory.
 | `ode-tableau` | Butcher tableaus, `define-tableau`, rooted trees and order conditions |
 | `ode-tableau-catalog` | Explicit tableaus: `euler`, `heun-euler`, `kutta3`, `rk4`, `rk4-38`, `bs32`, `rkf45`, `rkn34`, `dopri5`, `oz3`-`oz5`, `verner65`, `fehlberg78`; implicit tableaus (no solver yet) |
 | `ode-vspace` | Vector spaces for states (f64vector by default) |
-| `ode-erk` | Explicit Runge-Kutta steppers (`make-erk-stepper`, `make-rcl-stepper`) |
+| `ode-erk` | Explicit Runge-Kutta stepper (`make-erk-stepper`) |
+| `ode-problem` | The problem protocol, and problems given by Scheme procedures (`make-ode-problem`) |
+| `ode-method` | Methods made from tableaus (`erk-method`), and steppers bound to problems (`method-stepper`) |
 | `ode-control` | Step-size controllers (PI, I) and error norms |
 | `ode-events` | Tolerant comparisons, crossing classification, root finders (Brent, Illinois, secant, bisection), event locator |
 | `ode-solver` | Initial value problem solver (`make-ode-solver`) |
 | `ode-step-scheduler` | The step-scheduler IR: flat-step and phase-cycle schedulers |
-| `ode-hybrid` | Hybrid models, the Scheme driver (`make-hybrid-integral`, `hybrid-run`), and `hybrid-solve` on the general solver |
-| `ode-crunch` | Compiling, caching and loading generated CRUNCH modules |
-| `ode-codegen` | Steppers generated from tableaus (`tableau->crunch`, `make-crunch-stepper`) |
-| `ode-crunch-hybrid` | Step schedulers compiled to native code (`step-scheduler->crunch`) and their run contexts |
+| `ode-hybrid` | Hybrid models (`make-hybrid-model`), the Scheme driver (`make-hybrid-integral`, `hybrid-run`), and `hybrid-solve` on the general solver |
+| `ode-crunch` | CRUNCH units (`crunch-unit`, `unit-ref`), linking, compiling, caching and loading generated modules |
+| `ode-codegen` | Problems written in CRUNCH (`make-crunch-problem`), steppers generated for them (`method->crunch`, `crunch-link`) |
+| `ode-crunch-hybrid` | Hybrid models written in CRUNCH (`make-crunch-hybrid-model`), step schedulers compiled to native code (`crunch-hybrid-link`) and their run contexts |
 
-Each module's source file starts with a description of its interface.
 
 ## Examples
+
+The `examples` directory holds runnable programs; run each with
+`csi -s examples/<name>.scm` after installing the egg:
+
+| Example | Contents |
+|---|---|
+| `ivp.scm` | An initial value problem solved with two methods |
+| `crunch-ivp.scm` | The same problem written in CRUNCH, with a context argument |
+| `hybrid-iaf.scm` | An integrate-and-fire neuron on the phase-cycle driver and on `hybrid-solve` |
+| `crunch-hybrid-iaf.scm` | The same neuron written in CRUNCH, on the compiled driver |
+| `crunch-units.scm` | CRUNCH units, references between them, and linking |
 
 ### Solving an initial value problem
 
 ```scheme
-(import srfi-4 ode-tableau-catalog ode-solver)
+(import srfi-4 ode-tableau-catalog ode-problem ode-method ode-solver)
 
 ;; Van der Pol oscillator
-(define (vdp! t y ydot)
-  (f64vector-set! ydot 0 (f64vector-ref y 1))
-  (f64vector-set! ydot 1 (- (* (- 1.0 (* (f64vector-ref y 0) (f64vector-ref y 0)))
-                               (f64vector-ref y 1))
-                            (f64vector-ref y 0))))
+(define mu 1.0)
 
-(define s (make-ode-solver dopri5 vdp! 2 rtol: 1e-8 atol: 1e-10))
+(define (vdp t y ydot)
+  (let ((y0 (f64vector-ref y 0)) (y1 (f64vector-ref y 1)))
+    (f64vector-set! ydot 0 y1)
+    (f64vector-set! ydot 1 (- (* (* mu (- 1.0 (* y0 y0))) y1) y0))))
+
+(define problem (make-ode-problem n: 2 rhs: vdp))
+(define s (make-ode-solver (erk-method dopri5) problem rtol: 1e-8 atol: 1e-10))
 (solver-init! s 0.0 (f64vector 2.0 0.0))
 (define y (make-f64vector 2))
 (do ((t 1.0 (+ t 1.0))) ((> t 5.0))
@@ -88,119 +109,117 @@ Each module's source file starts with a description of its interface.
 (print (solver-statistics s))
 ```
 
+The same problem with another method is
+`(make-ode-solver (erk-method rk4) problem fixed-step: 0.01)`.
+
+### A problem written in CRUNCH
+
+The right-hand side is a kernel of a CRUNCH unit. The problem names
+the roles of its parameters; every other parameter is a context
+argument, a vector the problem passes to each call. The solver
+generates a stepper for the kernel, compiles both and steps in native
+code.
+
+```scheme
+(import srfi-4 ode-tableau-catalog ode-method ode-solver ode-crunch ode-codegen)
+
+(define vdp-unit
+  (crunch-unit vdp (export rhs)
+    (: (rhs f64vector f64vector f64vector f64vector) void)
+    (define (rhs tv y mu dy)
+      (let ((y0 (f64vector-ref y 0)) (y1 (f64vector-ref y 1)))
+        (f64vector-set! dy 0 y1)
+        (f64vector-set! dy 1 (- (* (* (f64vector-ref mu 0) (- 1.0 (* y0 y0))) y1) y0))))))
+
+(define mu (f64vector 1.0))
+(define problem
+  (make-crunch-problem n: 2 unit: vdp-unit
+                       rhs: '(rhs time: tv state: y out: dy)
+                       context: `((mu f64vector ,mu))))
+
+(define s (make-ode-solver (erk-method dopri5) problem rtol: 1e-8 atol: 1e-10))
+```
+
+Names in a unit are local to it. When units are linked into one
+module, each name `name` of unit `u` becomes `u_ID_name`, where `ID`
+is a hash of the module's code, so that the C names of all loaded
+modules differ.
+
 ### A hybrid model
 
 A leaky integrate-and-fire neuron: v rises toward -70 + 20/0.2 and
 is reset to -65 when it reaches 25.
 
 ```scheme
-(import srfi-4 ode-tableau-catalog ode-events ode-hybrid)
+(import srfi-4 ode-tableau-catalog ode-method ode-events ode-hybrid)
+
+(define Isyn 20.0) (define gL 0.2) (define vL -70.0) (define C 1.0)
+(define theta 25.0) (define vreset -65.0)
 
 (define iaf
   (make-hybrid-model
    n: 1 nev: 1
-   rhs!: (lambda (t y d r ydot)
-           (f64vector-set! ydot 0 (/ (+ (* -0.2 (- (f64vector-ref y 0) -70.0)) 20.0) 1.0)))
-   cond!: (lambda (t y e d r eout)
-            (f64vector-set! eout 0 (- (f64vector-ref y 0) 25.0))
-            eout)
-   pos!: (lambda (t y e d r yout)
-           (f64vector-set! yout 0 (if (signal-gte (f64vector-ref e 0) 0.0)
-                                      -65.0
-                                      (f64vector-ref y 0)))
-           yout)))
+   rhs: (lambda (t y d r ydot)
+          (f64vector-set! ydot 0 (/ (+ (* (- gL) (- (f64vector-ref y 0) vL)) Isyn) C)))
+   cond: (lambda (t y e d r eout)
+           (f64vector-set! eout 0 (- (f64vector-ref y 0) theta))
+           eout)
+   pos: (lambda (t y e d r yout)
+          (f64vector-set! yout 0 (if (signal-gte (f64vector-ref e 0) 0.0)
+                                     vreset
+                                     (f64vector-ref y 0)))
+          yout)))
 
-(let-values (((step sch) (make-hybrid-integral iaf tab: dopri5)))
-  (hybrid-run step sch (make-hybrid-state iaf sch 0.0 (f64vector -65.0) 0.001) 50.0
+(let-values (((step sch) (make-hybrid-integral iaf method: (erk-method dopri5 kernel: 'rcl))))
+  (hybrid-run step sch (make-hybrid-state iaf sch 0.0 (f64vector vreset) 0.001) 50.0
               on-state: (lambda (st)
                           (when (eq? (hybrid-root-tag (hybrid-state-ref sch st 'root)) 'found)
                             (print "spike at " (hybrid-state-ref sch st 'x))))))
 ```
 
-### A generated stepper
-
-`tableau->crunch` generates the step and dense-output kernels of a
-tableau, calling a right-hand side written in CRUNCH, and
-`crunch-compile-module` compiles and loads them. The string
-`crunch-id-placeholder` in names is replaced by a hash of the module's
-source, so that names differ between modules.
-
-```scheme
-(import srfi-4 ode-tableau-catalog ode-erk ode-crunch ode-codegen)
-
-(define rhs (string->symbol (string-append "ex_" crunch-id-placeholder "_vdp")))
-(define-values (forms names)
-  (tableau->crunch dopri5 kernel: 'fast
-                   prefix: (string-append "ex_" crunch-id-placeholder)
-                   rhs-call: (lambda (tv y out) `(,rhs ,tv ,y ,out))))
-(define text
-  (crunch-module-text
-   (append
-    (list `(: (,rhs f64vector f64vector f64vector) void)
-          `(define (,rhs tv y dy)
-             (begin
-               (f64vector-set! dy 0 (f64vector-ref y 1))
-               (f64vector-set! dy 1 (- (* (- 1.0 (* (f64vector-ref y 0) (f64vector-ref y 0)))
-                                          (f64vector-ref y 1))
-                                       (f64vector-ref y 0))))))
-    forms)
-   names))
-(define-values (kernels compiled?) (crunch-compile-module text))
-
-;; the same protocol as make-erk-stepper's steppers
-(define st (make-crunch-stepper dopri5 kernels 2))
-(define y1 (make-f64vector 2))
-(define err (make-f64vector 2))
-(stepper-step! st #f 0.0 (f64vector 2.0 0.0) 0.01 y1 err)
-```
+A hybrid model is also a problem for its continuous part, so
+`hybrid-solve` integrates it with any method:
+`(hybrid-solve iaf (erk-method dopri5) 0.0 (f64vector vreset) 50.0)`.
 
 ### A compiled hybrid driver
 
-`step-scheduler->crunch` compiles a step scheduler, with calls to the
-model's kernels and a stepper generated with `kernel: 'rcl`, into one
-`run` kernel. A run context holds that kernel's buffers. Each call to
-`crunch-hybrid-run!` integrates to a given time in native code,
-records every state, and can be resumed. Model kernels take the
-arguments of salt's kernels: time, state, parameters, discrete state,
-regime flags and external inputs.
+A hybrid CRUNCH model describes each of its kernels by the roles of
+its parameters (time, state, thresholds, discrete state, regime flags,
+output). The step scheduler, the kernels and a stepper are compiled
+into one `run` kernel. A run context holds that kernel's buffers. Each
+call to `crunch-hybrid-run!` integrates to a given time in native
+code, records every state, and can be resumed. The body of a unit is
+quasiquoted, so `,name` inserts the value of a Scheme constant into
+the CRUNCH code; a constant that should change between runs belongs
+in a context argument instead.
 
 ```scheme
-(import srfi-4 ode-tableau ode-tableau-catalog ode-crunch ode-codegen
-        ode-step-scheduler ode-crunch-hybrid)
+(import srfi-4 ode-tableau-catalog ode-method ode-crunch ode-crunch-hybrid)
 
-(define prefix (string-append "iaf_" crunch-id-placeholder))
-(define (K name) (string->symbol (string-append prefix "_" name)))
-(define kernel-args
-  '(f64vector f64vector f64vector f64vector f64vector s64vector f64vector f64vector))
-(define model-forms
-  `((: (,(K "rhs") ,@kernel-args f64vector) void)
-    (define (,(K "rhs") tv y p fld d r ext extev dy)
-      (f64vector-set! dy 0 (/ (+ (* -0.2 (- (f64vector-ref y 0) -70.0)) 20.0) 1.0)))
-    (: (,(K "cond") f64vector ,@kernel-args f64vector) void)
-    (define (,(K "cond") tv y e p fld d r ext extev out)
-      (f64vector-set! out 0 (- (f64vector-ref y 0) 25.0)))
-    (: (,(K "pos") f64vector ,@kernel-args f64vector) void)
-    (define (,(K "pos") tv y e p fld d r ext extev out)
-      (f64vector-set! out 0 (if (>= (f64vector-ref e 0) 0.0) -65.0 (f64vector-ref y 0))))))
+(define Isyn 20.0) (define gL 0.2) (define vL -70.0) (define C 1.0)
+(define theta 25.0) (define vreset -65.0)
 
-(define-values (st-forms st-names)
-  (tableau->crunch dopri5 kernel: 'rcl prefix: prefix
-                   rhs-call: (lambda (tv y out) `(,(K "rhs") ,tv ,y p fld d r ext extev ,out))
-                   extra-args: '((p . f64vector) (fld . f64vector) (d . f64vector)
-                                 (r . s64vector) (ext . f64vector) (extev . f64vector))))
-(define (call name)
-  (lambda (tv y e d r out) `(,(K name) ,tv ,y ,e p fld ,d ,r ext extev ,out)))
-(define-values (run run-forms)
-  (step-scheduler->crunch (make-phase-cycle-scheduler) prefix
-                          stepper: st-names stages: (tableau-stages dopri5)
-                          cond-call: (call "cond") pos-call: (call "pos")))
-(define-values (installed compiled?)
-  (crunch-compile-module
-   (crunch-module-text (append model-forms st-forms run-forms) `((run . ,run)))))
+(define iaf-unit
+  (crunch-unit iaf (export rhs threshold reset)
+    (: (rhs f64vector f64vector f64vector) void)
+    (define (rhs tv y dy)
+      (f64vector-set! dy 0 (/ (+ (* (- ,gL) (- (f64vector-ref y 0) ,vL)) ,Isyn) ,C)))
+    (: (threshold f64vector f64vector f64vector f64vector) void)
+    (define (threshold tv y e out)
+      (f64vector-set! out 0 (- (f64vector-ref y 0) ,theta)))
+    (: (reset f64vector f64vector f64vector f64vector) void)
+    (define (reset tv y e out)
+      (f64vector-set! out 0 (if (>= (f64vector-ref e 0) 0.0) ,vreset (f64vector-ref y 0))))))
 
-(define ctx (make-crunch-hybrid-context (alist-ref 'run installed) 1 nev: 1
-                                        stages: (tableau-stages dopri5)))
-(crunch-hybrid-context-reset! ctx 0.0 (f64vector -65.0) 0.001)
+(define iaf
+  (make-crunch-hybrid-model
+   n: 1 nev: 1 unit: iaf-unit
+   rhs: '(rhs time: tv state: y out: dy)
+   cond: '(threshold time: tv state: y thresholds: e out: out)
+   pos: '(reset time: tv state: y thresholds: e out: out)))
+
+(define ctx (make-crunch-hybrid-context iaf (erk-method dopri5 kernel: 'rcl)))
+(crunch-hybrid-context-reset! ctx 0.0 (f64vector vreset) 0.001)
 (let ((count (crunch-hybrid-run! ctx 50.0)))
   (do ((k 0 (+ k 1))) ((= k count))
     (let ((rc (crunch-hybrid-record ctx k)))   ; (x cx tag i ctl hs y e d r)
@@ -208,8 +227,9 @@ regime flags and external inputs.
         (print "spike at " (car rc))))))
 ```
 
-The salt egg generates all of this from a model description; see its
-`compile-model` and `salt-simulate`.
+The same model runs with the Scheme drivers as well, with its compiled
+stepper and kernels. The salt egg generates such models from a model
+description; see its `compile-model` and `salt-simulate`.
 
 ## Compiled code cache
 
@@ -239,7 +259,9 @@ but the tests do not.
 
 ## Status
 
-Version 0.1. The explicit and hybrid layers are complete and tested.
+Version 0.2. The explicit and hybrid layers are complete and tested.
+Version 0.2 separates methods from problems, and writes generated code
+in CRUNCH units; its interfaces differ from those of 0.1.
 Implicit solvers (SDIRK/ESDIRK, Radau IIA, linear solvers and
 Jacobians) are planned next; the stepper and solver interfaces may
 change when they are added.

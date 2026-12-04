@@ -11,7 +11,7 @@
 (define vdp-model
   (make-hybrid-model
    n: 2
-   rhs!: (lambda (t y d r ydot)
+   rhs: (lambda (t y d r ydot)
                    (f64vector-set! ydot 1 (f64vector-ref y 0))
                    (f64vector-set! ydot 0 (fp- (fp* (fp- 1.0 (fpexpt (f64vector-ref y 1) 2.0))
                                                     (f64vector-ref y 0))
@@ -36,24 +36,24 @@
 (define iaf-model
   (make-hybrid-model
    n: 1 nev: 1
-   rhs!: (lambda (t y d r ydot) (f64vector-set! ydot 0 (iaf-dv (f64vector-ref y 0))))
-   cond!: (lambda (t y e d r eout) (f64vector-set! eout 0 (fp- (f64vector-ref y 0) iaf-theta)) eout)
-   pos!: iaf-pos neg!: copy-neg))
+   rhs: (lambda (t y d r ydot) (f64vector-set! ydot 0 (iaf-dv (f64vector-ref y 0))))
+   cond: (lambda (t y e d r eout) (f64vector-set! eout 0 (fp- (f64vector-ref y 0) iaf-theta)) eout)
+   pos: iaf-pos neg: copy-neg))
 
 ;; The same neuron with a refractory regime of length trefr after each
 ;; spike, during which v is held.
 (define iafrefr-model
   (make-hybrid-model
    n: 1 nev: 2
-   rhs!: (lambda (t y d r ydot)
+   rhs: (lambda (t y d r ydot)
            (f64vector-set! ydot 0 (cond ((vector-ref r 1) 0.0)
                                         ((vector-ref r 0) (iaf-dv (f64vector-ref y 0)))
                                         (else 0.0))))
-   cond!: (lambda (t y e d r eout)
+   cond: (lambda (t y e d r eout)
             (f64vector-set! eout 1 (if (vector-ref r 1) (fp- t (f64vector-ref d 0)) -1.0))
             (f64vector-set! eout 0 (if (vector-ref r 0) (fp- (f64vector-ref y 0) iaf-theta) -1.0))
             eout)
-   pos!: iaf-pos neg!: copy-neg
+   pos: iaf-pos neg: copy-neg
    dsc: (lambda (t y e d)
           (f64vector (if (signal-gte (f64vector-ref e 0) 0.0) (fp+ t iaf-trefr) (f64vector-ref d 0))))
    regime: (lambda (e r)
@@ -89,7 +89,7 @@
   (let ((oracle (read-all (data-file "dynamics-traj.scm"))))
     (for-each
      (lambda (name m y0 e0 d0 r0)
-       (let-values (((step sch) (make-hybrid-integral m tab: dopri5)))
+       (let-values (((step sch) (make-hybrid-integral m method: (erk-method dopri5 kernel: 'rcl))))
          (let* ((lines (filter (lambda (l) (eq? (car l) name)) oracle))
                 (st0 (make-hybrid-state m sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0)))
            (let loop ((lines lines) (st st0) (k 0) (first-bad #f) (nbad 0))
@@ -132,12 +132,12 @@
   (define (tol t) (* 16.0 float-eps (max (abs t) 1.0)))
   (define (linear-stepper a)
     (object
-     ((stepper-step! self f t y h ynew err)
+     ((stepper-step! self t y h ynew err)
       (f64vector-set! ynew 0 (fp+ (f64vector-ref y 0) (fp* a h)))
       (f64vector-set! err 0 0.0)
       0)
      ((stepper-salt-error! self err abstol reltol) err)
-     ((stepper-dense! self f theta t0 h y0 y1 out)
+     ((stepper-dense! self theta t0 h y0 y1 out)
       (f64vector-set! out 0 (fp+ (f64vector-ref y0 0) (fp* (fp* a theta) h)))
       0)))
   (define (identity-pos t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)
@@ -145,14 +145,14 @@
   (define (linear-model conds regime?)
     (make-hybrid-model
      n: 1 nev: (length conds)
-     rhs!: (lambda (t y d r ydot) (f64vector-set! ydot 0 1.0))
-     cond!: (lambda (t y e d r eout)
+     rhs: (lambda (t y d r ydot) (f64vector-set! ydot 0 1.0))
+     cond: (lambda (t y e d r eout)
               (let loop ((cs conds) (i 0))
                 (unless (null? cs)
                   (f64vector-set! eout i ((car cs) t))
                   (loop (cdr cs) (+ i 1))))
               eout)
-     pos!: identity-pos
+     pos: identity-pos
      regime: (and regime? (lambda (e r) r))))
   (define (run conds max-steps #!key (regime? #f) (a 1.0) (x0 0.0))
     (let* ((m (linear-model conds regime?))
@@ -210,20 +210,20 @@
   (define (close? a b) (<= (abs (- a b)) (* 16.0 float-eps (max (abs b) 1.0))))
   (define stepper
     (object
-     ((stepper-step! self f t y h ynew err)
+     ((stepper-step! self t y h ynew err)
       (f64vector-set! ynew 0 (fp+ (f64vector-ref y 0) h)) (f64vector-set! err 0 0.0) 0)
      ((stepper-salt-error! self err abstol reltol) err)
-     ((stepper-dense! self f theta t0 h y0 y1 out)
+     ((stepper-dense! self theta t0 h y0 y1 out)
       (f64vector-set! out 0 (fp+ (f64vector-ref y0 0) (fp* theta h))) 0)))
   (define (found-state c0 c1)
     (let* ((m (make-hybrid-model
                n: 1 nev: 2
-               rhs!: (lambda (t y d r ydot) (f64vector-set! ydot 0 1.0))
-               cond!: (lambda (t y e d r eout)
+               rhs: (lambda (t y d r ydot) (f64vector-set! ydot 0 1.0))
+               cond: (lambda (t y e d r eout)
                         (f64vector-set! eout 0 (fp- t c0))
                         (f64vector-set! eout 1 (fp- t c1))
                         eout)
-               pos!: (lambda (t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)))
+               pos: (lambda (t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)))
            (eng (make-salt-engine m #f stepper: stepper)))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (let loop ((st (make-hybrid-state m sch 0.0 (f64vector 0.0) h0 e0: (f64vector (- c0) (- c1))))
@@ -258,7 +258,7 @@
   ;; Collects the times of RootFound states up to tmax.
   (define (event-times m tmax #!key (y0 #f) (e0 #f) (d0 #f) (r0 #f) (abstol 1e-10) (reltol 1e-10)
                        (maxstep 0.5))
-    (let ((eng (make-salt-engine m dopri5 abstol: abstol reltol: reltol maxstep: maxstep)))
+    (let ((eng (make-salt-engine m (erk-method dopri5 kernel: 'rcl) abstol: abstol reltol: reltol maxstep: maxstep)))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (let ((times '()))
           (hybrid-run step sch (make-hybrid-state m sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0) tmax
@@ -304,11 +304,11 @@
   (let* ((g 9.8) (k 0.8) (h0 1.0)
          (ball (make-hybrid-model
                 n: 2 nev: 1
-                rhs!: (lambda (t y d r ydot)
+                rhs: (lambda (t y d r ydot)
                         (f64vector-set! ydot 0 (f64vector-ref y 1))
                         (f64vector-set! ydot 1 (- g)))
-                cond!: (lambda (t y e d r eout) (f64vector-set! eout 0 (fpneg (f64vector-ref y 0))) eout)
-                pos!: (lambda (t y e d r yout)
+                cond: (lambda (t y e d r eout) (f64vector-set! eout 0 (fpneg (f64vector-ref y 0))) eout)
+                pos: (lambda (t y e d r yout)
                         (f64vector-set! yout 0 (f64vector-ref y 0))
                         (f64vector-set! yout 1 (fp* (- k) (f64vector-ref y 1)))
                         yout)))
