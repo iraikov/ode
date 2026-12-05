@@ -26,13 +26,13 @@
 ;;;;     solution and the error estimate are one linear combination over
 ;;;;     the nonzero coefficients (vspace-lincomb!), on any vector space.
 ;;;;
-;;;;   - make-rcl-stepper: reproduces, the arithmetic of the
-;;;;   continuous steppers in the SML Runge-Kutta library of the salt egg
-;;;;   (sml-lib/rk/rk.sml) (common-denominator coefficient lists, sums accumulated from
-;;;;   the first nonzero term, scaling by h/d at the end, the dense
-;;;;   output summed from the last stage down), so that its results
-;;;;   can be compared with that implementation.  It works
-;;;;   on f64vectors only.
+;;;;   - make-rcl-stepper: the rational coefficient list (RCL) kernel.
+;;;;     Each row of coefficients is a common denominator d and a list of
+;;;;     numerators; a sum is accumulated from its first nonzero term and
+;;;;     scaled by h/d at the end, and the dense output is summed from the
+;;;;     last stage down.  Its error estimate can be scaled per component
+;;;;     (stepper-scale-error!).  It works on f64vectors only, and needs
+;;;;     a tableau with a continuous extension.
 ;;;;
 ;;;; Dense output uses the tableau's continuous extension when it has
 ;;;; one, and otherwise cubic Hermite interpolation between (y_n, f_n)
@@ -43,7 +43,13 @@
   (stepper? stepper-name stepper-order stepper-embedded-order stepper-dense-order
    stepper-stages stepper-fsal? stepper-vspace
    stepper-step! stepper-accept! stepper-invalidate! stepper-dense!
-   stepper-k1 stepper-salt-error!
+   stepper-k1 stepper-scale-error! stepper-state stepper-set-state!
+   stepper-cache? make-stepper-cache stepper-cache-k1-valid? stepper-cache-fsal-pending?
+   stepper-cache-f1-valid? stepper-cache-f1-valid-set!
+   stepper-cache-first-stage! stepper-cache-accept! stepper-cache-invalidate!
+   stepper-cache-snapshot stepper-cache-restore!
+   stepper-snapshot? stepper-snapshot-k1-valid? stepper-snapshot-fsal-pending?
+   stepper-snapshot-f1-valid?
    make-erk-stepper make-rcl-stepper)
 
   (import (scheme base) (chicken base) (chicken flonum) (chicken fixnum)
@@ -85,9 +91,91 @@
   ;; The first-stage derivative f(t, y) of the last step.
   (define-operation (stepper-k1 st))
 
-  ;; rcl kernel only: err := err_i * yscal_i, the scaling rk.sml's core3
-  ;; applies (yscal_i = 1/(abstol + reltol |k_s,i| + 1e-30)).
-  (define-operation (stepper-salt-error! st err abstol reltol))
+  ;; A copy of what the next step and dense output reuse from earlier
+  ;; steps (a stepper-snapshot), which later steps do not change.  The
+  ;; stages of the last step are not part of it: dense output of the step
+  ;; before a snapshot is not available after stepper-set-state!.
+  (define-operation (stepper-state st))
+
+  ;; Replaces the reusable state with that of snapshot, taken from a
+  ;; stepper of the same method and dimension.
+  (define-operation (stepper-set-state! st snapshot))
+
+  ;; rcl kernel only: scales the error estimate in place,
+  ;; err_i := err_i * yscal_i with yscal_i = 1/(abstol + reltol |k_s,i| + 1e-30),
+  ;; k_s the last stage.  Returns err.
+  (define-operation (stepper-scale-error! st err abstol reltol))
+
+  ;;;; ------------------------------------------------------------
+  ;;;; Stepper cache
+  ;;;; ------------------------------------------------------------
+
+  ;; What a stepper reuses from earlier steps:
+  ;;   k1-valid?     k_1 already holds f(t, y) for the next step
+  ;;   fsal-pending? the last stage must be copied into k_1 before the
+  ;;                 next step (first-same-as-last methods)
+  ;;   f1-valid?     f at the end of the last step has been evaluated,
+  ;;                 for the cubic Hermite dense output
+  (define-record-type stepper-cache
+    (make-stepper-cache k1-valid? fsal-pending? f1-valid?)
+    stepper-cache?
+    (k1-valid? stepper-cache-k1-valid? stepper-cache-k1-valid-set!)
+    (fsal-pending? stepper-cache-fsal-pending? stepper-cache-fsal-pending-set!)
+    (f1-valid? stepper-cache-f1-valid? stepper-cache-f1-valid-set!))
+
+  ;; How the step about to be taken obtains k_1: 'copy (from the last
+  ;; stage of the previous step), 'reuse, or 'evaluate.  Records that k_1
+  ;; is valid after this step, and that f at its end is not known yet.
+  (define (stepper-cache-first-stage! c)
+    (let ((how (cond ((stepper-cache-fsal-pending? c) 'copy)
+                     ((stepper-cache-k1-valid? c) 'reuse)
+                     (else 'evaluate))))
+      (stepper-cache-fsal-pending-set! c #f)
+      (stepper-cache-k1-valid-set! c #t)
+      (stepper-cache-f1-valid-set! c #f)
+      how))
+
+  ;; The last step was accepted: k_1 of the next step starts at a new
+  ;; point; for a first-same-as-last method it is the last stage.
+  (define (stepper-cache-accept! c fsal?)
+    (stepper-cache-k1-valid-set! c #f)
+    (when fsal? (stepper-cache-fsal-pending-set! c #t)))
+
+  ;; Forget every reusable stage.
+  (define (stepper-cache-invalidate! c)
+    (stepper-cache-k1-valid-set! c #f)
+    (stepper-cache-fsal-pending-set! c #f))
+
+  ;; A stepper's reusable state: the cache flags, and copies of k_1, of
+  ;; the last stage, and of f at the end of the last step, each #f when
+  ;; the flags say it is not reused.
+  (define-record-type stepper-snapshot
+    (make-stepper-snapshot k1-valid? fsal-pending? f1-valid? k1 klast f1)
+    stepper-snapshot?
+    (k1-valid? stepper-snapshot-k1-valid?) (fsal-pending? stepper-snapshot-fsal-pending?)
+    (f1-valid? stepper-snapshot-f1-valid?)
+    (k1 stepper-snapshot-k1) (klast stepper-snapshot-klast) (f1 stepper-snapshot-f1))
+
+  ;; A snapshot of cache c, copying the vectors k1, klast and f1 with
+  ;; (copy v) where the flags say they are reused.
+  (define (stepper-cache-snapshot c copy k1 klast f1)
+    (make-stepper-snapshot (stepper-cache-k1-valid? c) (stepper-cache-fsal-pending? c)
+                           (stepper-cache-f1-valid? c)
+                           (and (stepper-cache-k1-valid? c) (copy k1))
+                           (and (stepper-cache-fsal-pending? c) (copy klast))
+                           (and (stepper-cache-f1-valid? c) f1 (copy f1))))
+
+  ;; Restores cache c and the vectors k1, klast and f1 from snapshot,
+  ;; with (copy-into! dst src).
+  (define (stepper-cache-restore! c snapshot copy-into! k1 klast f1)
+    (unless (stepper-snapshot? snapshot)
+      (error 'stepper-set-state! "not a stepper snapshot" snapshot))
+    (stepper-cache-k1-valid-set! c (stepper-snapshot-k1-valid? snapshot))
+    (stepper-cache-fsal-pending-set! c (stepper-snapshot-fsal-pending? snapshot))
+    (stepper-cache-f1-valid-set! c (and f1 (stepper-snapshot-f1-valid? snapshot)))
+    (when (stepper-snapshot-k1 snapshot) (copy-into! k1 (stepper-snapshot-k1 snapshot)))
+    (when (stepper-snapshot-klast snapshot) (copy-into! klast (stepper-snapshot-klast snapshot)))
+    (when (and f1 (stepper-snapshot-f1 snapshot)) (copy-into! f1 (stepper-snapshot-f1 snapshot))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Shared helpers
@@ -135,9 +223,7 @@
            (ks (list->vector (map (lambda (i) (vspace-new vs)) (iota s))))
            (ytmp (vspace-new vs))
            (f1 (vspace-new vs))            ; f at the end of the step (Hermite, non-FSAL)
-           (f1-valid #f)
-           (k1-valid #f)                   ; ks[0] holds f(t, y) for the next step
-           (fsal-pending #f)               ; ks[s-1] must be copied into ks[0]
+           (cache (make-stepper-cache #f #f #f))
            ;; Per stage: coefficients and states of the nonzero a_ij.
            (stage-terms
             (list->vector
@@ -180,32 +266,28 @@
        ((stepper-k1 self) (vector-ref ks 0))
 
        ((stepper-step! self t y h ynew err)
-        (let ((nfe 0))
-          (cond (fsal-pending
-                 (vspace-copy! vs (vector-ref ks 0) (vector-ref ks (fx- s 1)))
-                 (set! fsal-pending #f))
-                ((not k1-valid)
-                 (rhs! t y (vector-ref ks 0))
-                 (set! nfe (fx+ nfe 1))))
-          (set! k1-valid #t)
+        (let ((first (case (stepper-cache-first-stage! cache)
+                       ((copy) (vspace-copy! vs (vector-ref ks 0) (vector-ref ks (fx- s 1))) 0)
+                       ((reuse) 0)
+                       (else (rhs! t y (vector-ref ks 0)) 1))))
           (do ((i 1 (fx+ i 1))) ((fx= i s))
             (let ((terms (vector-ref stage-terms i)))
               (vspace-lincomb! vs ytmp y h (car terms) (cdr terms))
-              (rhs! (fp+ t (fp* (f64vector-ref c i) h)) ytmp (vector-ref ks i))
-              (set! nfe (fx+ nfe 1))))
+              (rhs! (fp+ t (fp* (f64vector-ref c i) h)) ytmp (vector-ref ks i))))
           (vspace-lincomb! vs ynew y h (car b-terms) (cdr b-terms))
           (when (and err e-terms)
             (vspace-lincomb! vs err #f h (car e-terms) (cdr e-terms)))
-          (set! f1-valid #f)
-          nfe))
+          (fx+ first (fx- s 1))))
 
-       ((stepper-accept! self)
-        (set! k1-valid #f)
-        (when fsal (set! fsal-pending #t)))
+       ((stepper-accept! self) (stepper-cache-accept! cache fsal))
+       ((stepper-invalidate! self) (stepper-cache-invalidate! cache))
 
-       ((stepper-invalidate! self)
-        (set! k1-valid #f)
-        (set! fsal-pending #f))
+       ((stepper-state self)
+        (stepper-cache-snapshot cache (lambda (v) (let ((w (vspace-new vs))) (vspace-copy! vs w v) w))
+                                (vector-ref ks 0) (vector-ref ks (fx- s 1)) f1))
+       ((stepper-set-state! self snapshot)
+        (stepper-cache-restore! cache snapshot (lambda (dst src) (vspace-copy! vs dst src))
+                                (vector-ref ks 0) (vector-ref ks (fx- s 1)) f1))
 
        ((stepper-dense! self theta t0 h y0 y1 out)
         (cond ((fp= theta 0.0) (vspace-copy! vs out y0) 0)
@@ -215,32 +297,37 @@
                  (vspace-lincomb! vs out y0 h cs sts)
                  0))
               (else
-               (let* ((nfe 0)
-                      (fend (cond (fsal (vector-ref ks (fx- s 1)))
-                                  (f1-valid f1)
-                                  (else (rhs! (fp+ t0 h) y1 f1)
-                                        (set! nfe 1)
-                                        (set! f1-valid #t)
-                                        f1))))
+               ;; f at the end of the step: the last stage (FSAL), or one
+               ;; evaluation, kept for the other output points of this step
+               (let ((nfe (cond ((or fsal (stepper-cache-f1-valid? cache)) 0)
+                                (else (rhs! (fp+ t0 h) y1 f1)
+                                      (stepper-cache-f1-valid-set! cache #t)
+                                      1)))
+                     (fend (if fsal (vector-ref ks (fx- s 1)) f1)))
                  (let-values (((a0 a1 b0 b1) (hermite-coefficients theta)))
                    (vspace-lincomb! vs out #f 1.0 (f64vector a0 a1) (vector y0 y1))
                    (vspace-lincomb! vs out out h (f64vector b0 b1) (vector (vector-ref ks 0) fend)))
                  nfe))))
 
-       ((stepper-salt-error! self err abstol reltol)
-        (error 'stepper-salt-error! "only the rcl kernel scales errors as rk.sml does")))))
+       ((stepper-scale-error! self err abstol reltol)
+        (error 'stepper-scale-error! "only the rcl kernel scales its error estimate")))))
 
   ;;;; ------------------------------------------------------------
-  ;;;; rk.sml-exact kernel
+  ;;;; Rational coefficient list kernel
   ;;;; ------------------------------------------------------------
+
+  (define (f64vector-copy v) (list->f64vector (f64vector->list v)))
+  (define (f64vector-copy-into! dst src)
+    (do ((i 0 (fx+ i 1))) ((fx= i (f64vector-length src)))
+      (f64vector-set! dst i (f64vector-ref src i))))
 
   ;; RCL rows as (d . ns-f64vector).
   (define (rcl->pair r) (cons (car r) (list->f64vector (cdr r))))
 
-  ;; rk.sml's k_sum on component i: acc starts at 0.0; each nonzero
-  ;; numerator n contributes n*k (or k itself when n = 1) as acc := term
-  ;; + acc; the result is (h/d) * acc.  Numerator j is paired with stage
-  ;; kidx(j).
+  ;; The weighted sum of stages on component i for one RCL row (d . ns):
+  ;; acc starts at 0.0; each nonzero numerator n contributes n*k (or k
+  ;; itself when n = 1) as acc := term + acc; the result is (h/d) * acc.
+  ;; Numerator j is paired with stage kidx(j).
   (define (rcl-ksum h d ns ks i kidx)
     (let ((m (f64vector-length ns)))
       (let loop ((j 0) (acc 0.0))
@@ -276,10 +363,10 @@
            (vs (make-f64-vspace n))
            (ks (list->vector (map (lambda (i) (make-f64vector n 0.0)) (iota s))))
            (ytmp (make-f64vector n 0.0))
-           (f1 (make-f64vector n 0.0))
-           (f1-valid #f))
+           ;; nothing is reused: every stage is evaluated at every step
+           (cache (make-stepper-cache #f #f #f)))
       (unless ws
-        (error 'make-rcl-stepper "tableau has no dense output (rk.sml's core3 needs one)"
+        (error 'make-rcl-stepper "the rcl kernel needs a tableau with a continuous extension"
                (tableau-name tab)))
       (object
        ((stepper? self) #t)
@@ -292,8 +379,8 @@
        ((stepper-vspace self) vs)
        ((stepper-k1 self) (vector-ref ks 0))
 
-       ;; gen_ks + core3: every stage is evaluated (rk.sml does not reuse
-       ;; the last stage), stage i at t + c_i*h with y + k_sum(a_i).
+       ;; Every stage is evaluated (the last stage is never reused as the
+       ;; next step's first), stage i at t + c_i*h with y + the sum of row a_i.
        ((stepper-step! self t y h ynew err)
         (rhs! (fp+ t (fp* (f64vector-ref cs 0) h)) y (vector-ref ks 0))
         (do ((i 1 (fx+ i 1))) ((fx= i s))
@@ -309,22 +396,23 @@
         (when (and err ds)
           (do ((c 0 (fx+ c 1))) ((fx= c n))
             (f64vector-set! err c (rcl-ksum h (car ds) (cdr ds) ks c identity-index))))
-        (set! f1-valid #f)
         s)
 
        ((stepper-accept! self) #t)
        ((stepper-invalidate! self) #t)
+       ((stepper-state self) (stepper-cache-snapshot cache f64vector-copy #f #f #f))
+       ((stepper-set-state! self snapshot)
+        (stepper-cache-restore! cache snapshot f64vector-copy-into! #f #f #f))
 
-       ;; core3's error: mul(k_sum(h, dl, ks), yscal), with
-       ;; yscal = 1/(abstol + reltol*|k_s| + 1e-30), the last stage.
-       ((stepper-salt-error! self err abstol reltol)
+       ;; err (the sum of the error row) times yscal per component.
+       ((stepper-scale-error! self err abstol reltol)
         (let ((klast (vector-ref ks (fx- s 1))))
           (do ((c 0 (fx+ c 1))) ((fx= c n) err)
             (let ((yscal (fp/ 1.0 (fp+ (fp+ abstol (fp* reltol (fpabs (f64vector-ref klast c))))
                                        1e-30))))
               (f64vector-set! err c (fp* (f64vector-ref err c) yscal))))))
 
-       ;; hinterp / bk_sum: thetas_p = pow(theta, p), p = 1 .. #rows;
+       ;; Dense output: thetas_p = pow(theta, p), p = 1 .. #rows;
        ;; per stage bsum = sum_p n_p theta_p accumulated from 0.0; the
        ;; stage term is (h/d) * (bsum * k) (or (h/d) * k when bsum = 1,
        ;; skipped when bsum = 0); terms are summed from the last stage

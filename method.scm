@@ -8,7 +8,7 @@
 ;;;; An explicit Runge-Kutta method has one of two kernels (see ode-erk):
 ;;;;
 ;;;;   'fast  make-erk-stepper's linear combinations, on any vector space;
-;;;;   'rcl   make-rcl-stepper's arithmetic of salt's rk.sml, on
+;;;;   'rcl   make-rcl-stepper's rational coefficient list arithmetic, on
 ;;;;          f64vectors; the tableau needs a continuous extension.
 
 (module ode-method

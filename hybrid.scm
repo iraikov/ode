@@ -11,11 +11,10 @@
 ;;;; model as to any problem.  The phase-cycle driver
 ;;;; executes a step scheduler (ode-step-scheduler): step-scheduler->procedure
 ;;;; compiles a scheduler and a table of primitives into a procedure that
-;;;; maps one hybrid state to the next.  make-salt-engine supplies the
-;;;; primitives of salt's SML runtime (adaptive explicit Runge-Kutta
-;;;; steps with that runtime's error scaling and controller, crossing
-;;;; location by Brent's method on the dense output), so that
-;;;; make-hybrid-integral reproduces that runtime's trajectories.
+;;;; maps one hybrid state to the next.  make-rcl-engine supplies the
+;;;; primitives: adaptive explicit Runge-Kutta steps with the rcl
+;;;; kernel's error scaling, the step-size controller rcl-controller,
+;;;; and crossing location by Brent's method on the dense output.
 ;;;;
 ;;;; hybrid-solve is a second driver on the general solver (ode-solver)
 ;;;; with its event location: it integrates to the next event, applies the
@@ -43,9 +42,9 @@
    hybrid-root-tag
    make-controller-state controller-state? controller-state-accepted?
    controller-state-h controller-state-cst controller-state-r controller-state-tevent
-   salt-controller salt-error-norm salt-controller-update-event subtract-h
+   rcl-controller rms-error-norm rcl-controller-update-event subtract-h
    step-scheduler->procedure
-   make-salt-engine engine-prims engine-stepper
+   make-rcl-engine engine-prims engine-stepper
    make-hybrid-state hybrid-state-ref hybrid-state-fields
    make-hybrid-integral hybrid-run hybrid-solve)
 
@@ -83,13 +82,14 @@
   ;; threshold conditions.  A model without cond is purely continuous;
   ;; one with regime has regimes.
   (define (make-hybrid-model #!key n (nev 0) rhs (cond #f) (pos #f) (neg #f) (dsc #f) (regime #f))
-    (let ((cond! cond) (cur-d #f) (cur-r #f))
+    (let ((cond! cond) (current (make-discrete-state #f #f)))
       (unless (and n rhs) (error 'make-hybrid-model "n and rhs are required"))
       (when (and regime (not cond!))
         (error 'make-hybrid-model "a model with regimes needs cond"))
       (when (and cond! (not regime) (not pos))
         (error 'make-hybrid-model "a model with conditions needs pos"))
-      (let ((f (lambda (t y ydot) (rhs t y cur-d cur-r ydot))))
+      (let ((f (lambda (t y ydot)
+                 (rhs t y (discrete-state-d current) (discrete-state-r current) ydot))))
         (object
          ((hybrid-model? self) #t)
          ((problem? self) #t)
@@ -103,7 +103,7 @@
          ((hybrid-model-neg! self) neg)
          ((hybrid-model-dsc self) dsc)
          ((hybrid-model-regime self) regime)
-         ((hybrid-model-set-discrete! self d r) (set! cur-d d) (set! cur-r r))))))
+         ((hybrid-model-set-discrete! self d r) (discrete-state-set! current d r))))))
 
   ;; The step scheduler for a model's shape.
   (define (hybrid-model-step-scheduler m)
@@ -139,7 +139,7 @@
 
   ;; Root mean square of the elements of es (0 for an empty vector),
   ;; summed from the first element.
-  (define (salt-error-norm es)
+  (define (rms-error-norm es)
     (let ((n (f64vector-length es)))
       (if (fx> n 0)
           (let loop ((i 0) (ax 0.0))
@@ -154,8 +154,8 @@
   ;; exceeds 1 and proposes a retry that is a fraction of h; otherwise
   ;; proposes the next step size from the previous proposal.  Proposals
   ;; are bounded by maxstep above and float-eps below.
-  (define (salt-controller es h prev maxstep)
-    (let ((cerr (salt-error-norm es))
+  (define (rcl-controller es h prev maxstep)
+    (let ((cerr (rms-error-norm es))
           (h-prev (controller-state-h prev))
           (tevent (controller-state-tevent prev)))
       (if (fp> cerr 1.0)
@@ -170,7 +170,7 @@
 
   ;; After an event: the next step is at most half the smallest decrease
   ;; of any threshold between ev and ev2 (and at least float-eps).
-  (define (salt-controller-update-event st ev ev2)
+  (define (rcl-controller-update-event st ev ev2)
     (let* ((n (f64vector-length ev))
            (tevent (let loop ((i 0) (ax +inf.0))
                      (if (fx= i n)
@@ -193,6 +193,28 @@
   ;;;; ------------------------------------------------------------
   ;;;; Hybrid states
   ;;;; ------------------------------------------------------------
+
+  ;; The slots of a frame of a compiled scheduler phase: an alist from
+  ;; names to slot indices, and the next free index, which is the frame
+  ;; size so far.
+  (define-record-type slot-table
+    (make-slot-table alist next)
+    slot-table?
+    (alist slot-table-alist slot-table-alist-set!)
+    (next slot-table-next slot-table-next-set!))
+
+  ;; The index of name, or #f.
+  (define (slot-table-ref tbl name)
+    (cond ((assq name (slot-table-alist tbl)) => cdr)
+          (else #f)))
+
+  ;; The index of name, allocating the next free one on first use.
+  (define (slot-table-intern! tbl name)
+    (or (slot-table-ref tbl name)
+        (let ((i (slot-table-next tbl)))
+          (slot-table-alist-set! tbl (cons (cons name i) (slot-table-alist tbl)))
+          (slot-table-next-set! tbl (fx+ i 1))
+          i)))
 
   ;; A state is a vector of field values in the scheduler's field order.
   (define (hybrid-state-fields sch) (step-scheduler-fields sch))
@@ -244,19 +266,12 @@
         (cond ((assq name prims) => cdr)
               (else (error 'step-scheduler->procedure "no primitive" name))))
 
-      ;; Compiles one phase body.  slots is a mutable alist name -> index
-      ;; shared by the whole body; returns (values proc frame-size).
+      ;; Compiles one phase body.  The slot table is shared by the whole
+      ;; body; returns (values proc frame-size).
       (define (compile-body body)
-        (let ((slots (map cons fields (iota nfields)))
-              (next nfields))
-          (define (slot! name)
-            (cond ((assq name slots) => cdr)
-                  (else (set! slots (cons (cons name next) slots))
-                        (set! next (fx+ next 1))
-                        (fx- next 1))))
-          (define (slot name)
-            (cond ((assq name slots) => cdr)
-                  (else #f)))
+        (let ((slots (make-slot-table (map cons fields (iota nfields)) nfields)))
+          (define (slot! name) (slot-table-intern! slots name))
+          (define (slot name) (slot-table-ref slots name))
           (define (cvalue v)
             (cases step-schedule-value v
               (SV:C (c) (let ((k (case c ((none) #f) ((nil) '()) (else c))))
@@ -336,7 +351,7 @@
                   (lambda (fr)
                     (list->vector (map (lambda (cf) (cf fr)) cfs)))))))
           (let ((proc (cstmt body)))
-            (values proc next))))
+            (values proc (slot-table-next slots)))))
 
       (define (compile-phase name)
         (let-values (((proc size) (compile-body (step-scheduler-phase-body (step-scheduler-phase sch name)))))
@@ -359,7 +374,7 @@
                ((after) (after st)))))))))
 
   ;;;; ------------------------------------------------------------
-  ;;;; The salt engine
+  ;;;; The rcl engine
   ;;;; ------------------------------------------------------------
 
   (define-record-type engine
@@ -367,14 +382,24 @@
     engine?
     (prims engine-prims) (stepper engine-stepper))
 
-  ;; Primitives for model m reproducing salt's SML runtime, stepping
-  ;; with method (ode-method), an explicit method with the 'rcl kernel
-  ;; whose tableau has an embedded error estimate (DOPRI5 matches salt's
-  ;; default).  The stepper is the method bound to m (method-stepper), a
-  ;; compiled one for a model written in CRUNCH; the discrete state and
-  ;; regime flags are set in m before every adaptive step.
+  ;; The buffer the last adaptive step of the rcl engine wrote its result
+  ;; into; the response to a located crossing is copied into it.
+  (define-record-type engine-buffers
+    (make-engine-buffers last-out)
+    engine-buffers?
+    (last-out engine-buffers-last-out engine-buffers-last-out-set!))
+
+  ;; The primitives of the phase-cycle driver for model m, stepping with
+  ;; method (ode-method), an explicit method with the 'rcl kernel whose
+  ;; tableau has an embedded error estimate, such as DOPRI5.  A step is
+  ;; accepted when the root mean square of the scaled error estimate
+  ;; (stepper-scale-error!) is at most 1; rcl-controller proposes the
+  ;; next step size.  The stepper is the method bound to m
+  ;; (method-stepper), a compiled one for a model written in CRUNCH; the
+  ;; discrete state and regime flags are set in m before every adaptive
+  ;; step.
   ;;
-  ;;   abstol reltol  error tolerances of the step (rk.sml scaling).
+  ;;   abstol reltol  error tolerances of the step (stepper-scale-error!).
   ;;   maxstep        largest step size the controller proposes.
   ;;   maxiter        bound on retries of one adaptive step.
   ;;   stepper        a stepper (ode-erk's protocol) bound to m's
@@ -382,19 +407,18 @@
   ;;                  method may then be #f.
   ;;
   ;; Interpolated states share one buffer, and the response to a
-  ;; located crossing is copied into the buffer the last step wrote, as
-  ;; in that runtime.
-  (define (make-salt-engine m method #!key (abstol 1e-6) (reltol 1e-3) (maxstep 0.5) (maxiter 100)
-                            (stepper #f))
+  ;; located crossing is copied into the buffer the last step wrote.
+  (define (make-rcl-engine m method #!key (abstol 1e-6) (reltol 1e-3) (maxstep 0.5) (maxiter 100)
+                           (stepper #f))
     (unless (or stepper (eq? (method-kernel method) 'rcl))
-      (error 'make-salt-engine "the salt engine needs a method with the 'rcl kernel" (method-name method)))
+      (error 'make-rcl-engine "the rcl engine needs a method with the 'rcl kernel" (method-name method)))
     (let* ((n (hybrid-model-n m))
            (st (or stepper (method-stepper method m)))
            (err (make-f64vector n 0.0))
            (yi (make-f64vector n 0.0))
            ;; scratch for the conditions evaluated during root finding
            (etmp (make-f64vector (hybrid-model-nev m) 0.0))
-           (last-out #f)
+           (buffers (make-engine-buffers #f))
            (cond! (hybrid-model-cond! m))
            (pos! (hybrid-model-pos! m))
            (neg! (hybrid-model-neg! m))
@@ -409,9 +433,9 @@
           (unless (fx< iter maxiter)
             (error 'adapt-step! "convergence error in adaptive stepper" x h))
           (stepper-step! st x y h yout err)
-          (stepper-salt-error! st err abstol reltol)
-          (let ((cst2 (salt-controller err h cst maxstep)))
-            (set! last-out yout)
+          (stepper-scale-error! st err abstol reltol)
+          (let ((cst2 (rcl-controller err h cst maxstep)))
+            (engine-buffers-last-out-set! buffers yout)
             (if (controller-state-accepted? cst2)
                 (values yout h cst2 st)
                 (loop (fx+ iter 1) (controller-state-h cst2) cst2)))))
@@ -443,8 +467,9 @@
         (values (respond-y x y e d r yrsp) (if dsc (dsc x y e d) d) (regime e r)))
 
       (define (copy-into-last v)
-        (f64-copy-into! last-out v)
-        last-out)
+        (let ((last-out (engine-buffers-last-out buffers)))
+          (f64-copy-into! last-out v)
+          last-out))
 
       (define prims
         `((csum . ,csum)
@@ -467,7 +492,7 @@
            . ,(if has-regime
                   (lambda (i x y e d r ext extev yrsp) (respond-regime i x y e d r yrsp))
                   (lambda (i x y e ext extev yrsp) (respond-y x y e #f #f yrsp))))
-          (controller-update-event . ,salt-controller-update-event)
+          (controller-update-event . ,rcl-controller-update-event)
           (hs-pop . ,(lambda (hs)
                        (when (null? hs) (error 'hs-pop "empty substep stack"))
                        (values (car hs) (cdr hs))))
@@ -487,12 +512,13 @@
 
       (make-engine prims st)))
 
-  ;; The step procedure for model m on engine eng (a salt engine by
-  ;; default, built from method), and its scheduler: (values step sch).
+  ;; The step procedure for model m on engine eng (by default the rcl
+  ;; engine of method, make-rcl-engine), and its scheduler: (values step
+  ;; sch).
   (define (make-hybrid-integral m #!key (method #f) (engine #f))
     (let* ((sch (hybrid-model-step-scheduler m))
            (eng (or engine
-                    (if method (make-salt-engine m method)
+                    (if method (make-rcl-engine m method)
                         (error 'make-hybrid-integral "give method: or engine:")))))
       (values (step-scheduler->procedure sch (engine-prims eng)) sch)))
 
@@ -539,17 +565,20 @@
            (pos! (hybrid-model-pos! m)) (neg! (hybrid-model-neg! m))
            (dsc (hybrid-model-dsc m)) (regime (hybrid-model-regime m))
            (d (and d0 (f64-copy d0))) (r (and r0 (vector-copy r0)))
+           ;; the discrete state the event conditions are evaluated with
+           (current (make-discrete-state d r))
            (eprev (make-f64vector nev -inf.0))
            (s (make-ode-solver method m
                                rtol: rtol atol: atol h0: h0 hmax: hmax))
            (y (make-f64vector n 0.0)) (yrsp (make-f64vector n 0.0)) (e (make-f64vector nev 0.0)))
       (when cond!
-        (solver-set-events! s nev (lambda (t yy gout) (cond! t yy eprev d r gout))
+        (solver-set-events! s nev (lambda (t yy gout)
+                                    (cond! t yy eprev (discrete-state-d current) (discrete-state-r current) gout))
                             directions: (or directions (make-vector nev 1))
                             root-finder: root-finder))
       (hybrid-model-set-discrete! m d r)
       (solver-init! s t0 y0)
-      (let loop ((events '()) (k 0))
+      (let loop ((events '()) (k 0) (d d) (r r))
         (let* ((tr (solver-advance! s tend y))
                (info (solver-root-info s)))
           (cond
@@ -564,12 +593,12 @@
                    (y2 (if neg! (neg! tr y1 e d r yrsp) y1))
                    (d2 (if dsc (dsc tr y e d) d))
                    (r2 (if regime (regime e r) r)))
-              (set! d d2) (set! r r2)
-              (hybrid-model-set-discrete! m d r)
+              (discrete-state-set! current d2 r2)
+              (hybrid-model-set-discrete! m d2 r2)
               (f64-copy-into! eprev e)
               (f64-copy-into! y y2)
-              (when on-event (on-event tr info y d r))
+              (when on-event (on-event tr info y d2 r2))
               (solver-reinit! s tr y)
-              (loop (cons (cons tr info) events) (fx+ k 1)))))))))
+              (loop (cons (cons tr info) events) (fx+ k 1) d2 r2))))))))
 
 ) ; end module ode-hybrid

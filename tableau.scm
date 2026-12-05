@@ -598,7 +598,8 @@
   ;; all stored as flonums, so that r_i = n_i / d.  It is written as the
   ;; pair (d . (n_1 ... n_m)).  The form comes from Uwe Hollerbach's
   ;; Haskell library for Runge-Kutta methods (the rungekutta package on
-  ;; Hackage), where it serves two purposes: coefficients can be written
+  ;; Hackage, https://hackage.haskell.org/package/rungekutta-1.0.2),
+  ;; where it serves two purposes: coefficients can be written
   ;; in the source as exact fractions, and a weighted sum of stages
   ;;
   ;;     h sum_i r_i k_i  =  (h / d) sum_i n_i k_i

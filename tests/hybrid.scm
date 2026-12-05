@@ -136,7 +136,7 @@
       (f64vector-set! ynew 0 (fp+ (f64vector-ref y 0) (fp* a h)))
       (f64vector-set! err 0 0.0)
       0)
-     ((stepper-salt-error! self err abstol reltol) err)
+     ((stepper-scale-error! self err abstol reltol) err)
      ((stepper-dense! self theta t0 h y0 y1 out)
       (f64vector-set! out 0 (fp+ (f64vector-ref y0 0) (fp* (fp* a theta) h)))
       0)))
@@ -156,7 +156,7 @@
      regime: (and regime? (lambda (e r) r))))
   (define (run conds max-steps #!key (regime? #f) (a 1.0) (x0 0.0))
     (let* ((m (linear-model conds regime?))
-           (eng (make-salt-engine m #f stepper: (linear-stepper a))))
+           (eng (make-rcl-engine m #f stepper: (linear-stepper a))))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (run-until-found
          step sch
@@ -212,7 +212,7 @@
     (object
      ((stepper-step! self t y h ynew err)
       (f64vector-set! ynew 0 (fp+ (f64vector-ref y 0) h)) (f64vector-set! err 0 0.0) 0)
-     ((stepper-salt-error! self err abstol reltol) err)
+     ((stepper-scale-error! self err abstol reltol) err)
      ((stepper-dense! self theta t0 h y0 y1 out)
       (f64vector-set! out 0 (fp+ (f64vector-ref y0 0) (fp* theta h))) 0)))
   (define (found-state c0 c1)
@@ -224,7 +224,7 @@
                         (f64vector-set! eout 1 (fp- t c1))
                         eout)
                pos: (lambda (t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)))
-           (eng (make-salt-engine m #f stepper: stepper)))
+           (eng (make-rcl-engine m #f stepper: stepper)))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (let loop ((st (make-hybrid-state m sch 0.0 (f64vector 0.0) h0 e0: (f64vector (- c0) (- c1))))
                    (k 0))
@@ -248,7 +248,7 @@
 
   ;; A rejected step's retry is a fraction of the step attempted, even when
   ;; the stored step size is larger.
-  (let ((next (salt-controller (f64vector 4.0) 0.001
+  (let ((next (rcl-controller (f64vector 4.0) 0.001
                                (make-controller-state #t 0.4 0.4 0.0 +inf.0) 0.5)))
     (test-assert "controller: rejected" (not (controller-state-accepted? next)))
     (test "controller: retry is 0.9 * 4^-1/4 of the attempted step"
@@ -258,7 +258,7 @@
   ;; Collects the times of RootFound states up to tmax.
   (define (event-times m tmax #!key (y0 #f) (e0 #f) (d0 #f) (r0 #f) (abstol 1e-10) (reltol 1e-10)
                        (maxstep 0.5))
-    (let ((eng (make-salt-engine m (erk-method dopri5 kernel: 'rcl) abstol: abstol reltol: reltol maxstep: maxstep)))
+    (let ((eng (make-rcl-engine m (erk-method dopri5 kernel: 'rcl) abstol: abstol reltol: reltol maxstep: maxstep)))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (let ((times '()))
           (hybrid-run step sch (make-hybrid-state m sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0) tmax

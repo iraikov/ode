@@ -227,7 +227,7 @@
          (unless (null? rows)
            (let ((row (map bits->flonum (car rows))))
              (stepper-step! st t y h yn err)
-             (stepper-salt-error! st err abstol reltol)
+             (stepper-scale-error! st err abstol reltol)
              (check! (list-ref row 0) t)
              (check! (list-ref row 1) (f64vector-ref yn 0))
              (check! (list-ref row 2) (f64vector-ref yn 1))
@@ -291,3 +291,118 @@
     (let ((st (method-stepper (erk-method euler) p)) (y1 (make-f64vector 2)))
       (stepper-step! st 0.0 (f64vector 1.0 0.0) 0.5 y1 #f)
       (test "a bound stepper steps with the problem's rhs" '(1.0 -0.5) (f64vector->list y1)))))
+
+(test-group "digital filter controllers"
+  (define (close? a b) (<= (abs (- a b)) (* 1e-12 (abs b))))
+  (test "H211b coefficients" '(0.25 0.25 0.0 0.25 0.0) (filter-coefficients 'h211b))
+  (test "H312b coefficients" '(0.125 0.25 0.125 0.375 0.125) (filter-coefficients 'h312b))
+  (test "PI34 is the PI controller's (0.7, -0.4)" '(0.7 -0.4 0.0 0.0 0.0) (filter-coefficients 'pi34))
+  (test-assert "an unknown filter is an error" (raises? (lambda () (make-filter-controller 4 filter: 'h999))))
+  (test-assert "malformed coefficients are an error"
+               (raises? (lambda () (make-filter-controller 4 coefficients: '(1.0 0.0)))))
+  (test-assert "an unknown limiter is an error"
+               (raises? (lambda () (make-filter-controller 4 limiter: 'hard))))
+
+  ;; on accepted steps, PI34 with clipping proposes what the PI controller does
+  (let ((pi (make-pi-controller 4))
+        (f (make-filter-controller 4 filter: 'pi34 limiter: 'clip))
+        (errs '(0.3 0.8 0.05 0.6 0.95 0.2)))
+    (test-assert "PI34 with clipping equals the PI controller on accepted steps"
+                 (every (lambda (e) (close? (controller-propose f 0.1 e #t) (controller-propose pi 0.1 e #t)))
+                        errs)))
+
+  ;; the smooth limiter, from a neutral history
+  (let ((f (make-filter-controller 4 filter: 'h211b)))
+    (test "smooth limiter at the tolerance" (* 0.1 (+ 1.0 (atan (- 0.9 1.0))))
+          (controller-propose f 0.1 1.0 #t))
+    (test-assert "the smooth limiter bounds growth" (< (controller-propose f 0.1 1e-12 #t) (* 0.1 2.6)))
+    (controller-reset! f)
+    (test "reset restores the neutral history" (* 0.1 (+ 1.0 (atan (- 0.9 1.0))))
+          (controller-propose f 0.1 1.0 #t)))
+
+  ;; a rejection shrinks the step, and the next accepted step does not grow
+  (let* ((f (make-filter-controller 4 filter: 'h312b))
+         (h1 (controller-propose f 0.1 4.0 #f))
+         (h2 (controller-propose f h1 1e-6 #t)))
+    (test-assert "a rejected step shrinks" (< h1 0.1))
+    (test-assert "the step after a rejection does not grow" (<= h2 h1)))
+
+  ;; every filter closes the Arenstorf orbit, through make-ode-solver
+  (for-each
+   (lambda (name)
+     (let ((s (make-ode-solver (erk-method dopri5) (make-ode-problem n: 4 rhs: arenstorf)
+                               rtol: 1e-10 atol: 1e-10 controller: name))
+           (o (make-f64vector 4)))
+       (solver-init! s 0.0 arenstorf-y0)
+       (solver-advance! s arenstorf-period o)
+       (let ((e (max-diff o arenstorf-y0)) (st (solver-statistics s)))
+         (test-assert (format "~a closes the Arenstorf orbit: error ~a, ~a steps, ~a rejected"
+                              name e (cdr (assq 'steps st)) (cdr (assq 'rejected st)))
+                      (< e 1e-5)))))
+   '(pi pi42 pi33 h211pi h211b h312pid h312b)))
+
+(test-group "controller state"
+  ;; proposals for a sequence of (err . accepted?) from the controller's
+  ;; current history
+  (define (proposals ctl steps)
+    (map (lambda (s) (controller-propose ctl 0.1 (car s) (cdr s))) steps))
+  (define warmup '((0.3 . #t) (0.8 . #t) (2.0 . #f) (0.4 . #t)))
+  (define more '((0.6 . #t) (1.5 . #f) (0.2 . #t) (0.9 . #t)))
+  (for-each
+   (lambda (make label)
+     (let ((ctl (make)))
+       (proposals ctl warmup)
+       (let* ((snapshot (controller-state ctl))
+              (from-snapshot (lambda ()
+                               (let ((c (make))) (controller-set-state! c snapshot) (proposals c more))))
+              (before (from-snapshot))
+              (first (proposals ctl more)))
+         (test (format "~a: the snapshot is not changed by later steps" label)
+               before (from-snapshot))
+         (controller-set-state! ctl snapshot)
+         (test (format "~a: replaying from a restored state gives the same proposals" label)
+               first (proposals ctl more))
+         (let ((fresh (make)))
+           (controller-set-state! fresh snapshot)
+           (test (format "~a: a restored state carries over to another controller" label)
+                 first (proposals fresh more))))))
+   (list (lambda () (make-pi-controller 4)) (lambda () (make-filter-controller 4 filter: 'h312b)))
+   '("PI" "H312b"))
+  (test-assert "the history records the last accepted error"
+               (let ((ctl (make-pi-controller 4)))
+                 (controller-propose ctl 0.1 0.5 #t)
+                 (= (pi-state-err-prev (controller-state ctl)) 0.5)))
+  (test-assert "a PI controller refuses a filter state"
+               (raises? (lambda () (controller-set-state! (make-pi-controller 4)
+                                                          (controller-state (make-filter-controller 4)))))))
+
+(test-group "stepper state"
+  (for-each
+   (lambda (make label)
+     (let* ((st (make)) (y (f64vector 1.0 0.0)) (y1 (make-f64vector 2)) (h 0.1))
+       ;; two accepted steps, so a FSAL method has a stage to reuse
+       (stepper-step! st 0.0 y h y1 #f) (stepper-accept! st)
+       (stepper-step! st h y1 h y #f) (stepper-accept! st)
+       (let* ((snapshot (stepper-state st))
+              (next (lambda (s)
+                      (let ((out (make-f64vector 2)))
+                        (let ((nfe (stepper-step! s (* 2 h) y h out #f)))
+                          (list nfe (f64vector->list out))))))
+              (first (next st)))
+         (stepper-invalidate! st)
+         (stepper-set-state! st snapshot)
+         (test (format "~a: the step after a restored state is the same" label) first (next st))
+         (let ((fresh (make)))
+           (stepper-set-state! fresh snapshot)
+           (test (format "~a: a restored state carries over to another stepper" label)
+                 first (next fresh))))))
+   (list (lambda () (make-erk-stepper dopri5 (make-f64-vspace 2) osc))
+         (lambda () (make-erk-stepper rk4 (make-f64-vspace 2) osc))
+         (lambda () (make-rcl-stepper dopri5 2 osc)))
+   '("dopri5, FSAL" "rk4" "dopri5, rcl kernel"))
+  (let ((st (make-erk-stepper dopri5 (make-f64-vspace 2) osc)) (y1 (make-f64vector 2)))
+    (stepper-step! st 0.0 (f64vector 1.0 0.0) 0.1 y1 #f) (stepper-accept! st)
+    (let ((snap (stepper-state st)))
+      (test-assert "a FSAL snapshot holds the last stage" (stepper-snapshot-fsal-pending? snap))
+      (test-assert "a value that is not a snapshot is refused"
+                   (raises? (lambda () (stepper-set-state! st 'not-a-snapshot)))))))

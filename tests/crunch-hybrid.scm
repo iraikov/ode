@@ -12,13 +12,15 @@
 
 (test-group "CRUNCH runtime of the step-scheduler driver"
   (define (P . parts) (string->symbol (apply string-append parts)))
-  ;; the order of the salt kernel arguments, and that of the runtime
-  ;; helpers (the context, then the discrete state and regime flags)
+  ;; the order of the extra arguments of the test models' kernels, and
+  ;; that of the runtime helpers (the context, then the discrete state and
+  ;; regime flags)
   (define extra '(p fld d r ext extev))
   (define helper-extra '(p fld ext extev d r))
-  (define (salt-context)
+  (define (model-context)
     (map (lambda (name) (list name 'f64vector (make-f64vector 0))) '(p fld ext extev)))
-  ;; models in the kernel ABI of salt: y' = 1 with conditions t - p0 and
+  ;; models whose kernels take time, state, the context p fld ext extev,
+  ;; discrete state and regime flags: y' = 1 with conditions t - p0 and
   ;; t - p1, and Van der Pol
   (define lin-rhs (P "lin_rhs")) (define lin-cond (P "lin_cond")) (define vdp-rhs (P "vdp_rhs"))
   (define model-forms
@@ -41,10 +43,10 @@
   (define lin-problem
     (make-crunch-problem n: 1 unit: model-unit rhs: '(lin_rhs time: tv state: y disc: d regime: r out: dy)
                          kernels: '((cond lin_cond time: tv state: y thresholds: c disc: d regime: r out: cout))
-                         context: (salt-context)))
+                         context: (model-context)))
   (define vdp-problem
     (make-crunch-problem n: 2 unit: model-unit rhs: '(vdp_rhs time: tv state: y disc: d regime: r out: dy)
-                         context: (salt-context)))
+                         context: (model-context)))
   (define-values (lin-rt lin-units) (crunch-hybrid-runtime "h_rl" method lin-problem))
   (define-values (vdp-rt vdp-units) (crunch-hybrid-runtime "h_rv" method vdp-problem))
   (define ks (map (lambda (i) (string->symbol (string-append "k_" (number->string i)))) (iota 7)))
@@ -77,7 +79,7 @@
       (lin-step . ,(rt lin-rt 'step)) (lin-dense . ,(rt lin-rt 'dense))
       (lin-cond . ,(M 'lin_cond))
       (vdp-step . ,(rt vdp-rt 'step)) (vdp-dense . ,(rt vdp-rt 'dense))
-      (vdp-salt-error . ,(rt vdp-rt 'salt-error))))
+      (vdp-scale-error . ,(rt vdp-rt 'scale-error))))
   (define cache (create-temporary-directory))
 
   (define (same? a b)
@@ -98,26 +100,26 @@
     (define (k name) (cdr (assq name K)))
     (test-assert "the runtime compiles" compiled?)
 
-    ;; salt-controller, accepted and rejected, short and long steps
+    ;; rcl-controller, accepted and rejected, short and long steps
     (for-each
      (lambda (es h prev)
        (let ((C (make-f64vector 15 0.0)) (st (apply make-controller-state prev)))
          (put-ctl! C 0 st)
          ((k 'controller) es C (f64vector h 0.5) (s64vector 0 1))
-         (test (format "salt-controller, error ~a, h ~a" (f64vector->list es) h)
-               (ctl->list (salt-controller es h st 0.5)) (slot->list C 1))))
+         (test (format "rcl-controller, error ~a, h ~a" (f64vector->list es) h)
+               (ctl->list (rcl-controller es h st 0.5)) (slot->list C 1))))
      (list (f64vector 0.3 0.1) (f64vector 4.0 2.0) (f64vector 1e-9 1e-9) (f64vector 1.0000001)
            (f64vector 4.0) (make-f64vector 0))
      '(0.01 0.01 0.2 0.3 1e-17 0.1)
      (list '(#t 0.01 0.0 0.0 +inf.0) '(#t 0.4 0.0 0.0 5.0) '(#t 0.4 0.0 0.0 +inf.0)
            '(#f 0.3 2.0 2.0 1.0) '(#t 0.4 0.0 0.0 +inf.0) '(#t 0.1 0.0 0.0 +inf.0)))
 
-    ;; salt-controller-update-event
+    ;; rcl-controller-update-event
     (let ((C (make-f64vector 15 0.0)) (st (make-controller-state #t 0.4 0.1 0.1 7.0))
           (ev (f64vector 1.0 -2.0 0.5)) (ev2 (f64vector 0.25 -1.0 0.75)))
       (put-ctl! C 2 st)
       ((k 'update) C (s64vector 2 0) ev ev2)
-      (test "salt-controller-update-event" (ctl->list (salt-controller-update-event st ev ev2))
+      (test "rcl-controller-update-event" (ctl->list (rcl-controller-update-event st ev ev2))
             (slot->list C 0)))
 
     ;; fixthr!
@@ -146,10 +148,10 @@
            (vks (list-tabulate 7 (lambda (i) (make-f64vector 2 0.0))))
            (cst (make-controller-state #t 0.5 0.5 0.0 +inf.0))
            (st (make-crunch-stepper dopri5 `((step . ,(k 'vdp-step)) (dense . ,(k 'vdp-dense))
-                                             (salt-error . ,(k 'vdp-salt-error)))
+                                             (scale-error . ,(k 'vdp-scale-error)))
                                     2 kernel: 'rcl extra: (lambda () (list p p e0 r0 p p))))
            (m (make-hybrid-model n: 2 rhs: (lambda (t y d r yd) #f)))
-           (eng (make-salt-engine m #f stepper: st))
+           (eng (make-rcl-engine m #f stepper: st))
            (adapt (cdr (assq 'adapt-step! (engine-prims eng)))))
       (for-each
        (lambda (y0 h0)
@@ -213,8 +215,9 @@
   (define (P . parts) (string->symbol (apply string-append parts)))
   (define kt '(f64vector f64vector f64vector f64vector f64vector s64vector f64vector f64vector))
   (define gte (P "gte"))
-  ;; vdp, iaf and iafrefr of tests/hybrid.scm in the kernel ABI of salt,
-  ;; with the same operations
+  ;; vdp, iaf and iafrefr of tests/hybrid.scm, with the same operations,
+  ;; as kernels taking time, state, thresholds, the context p fld ext
+  ;; extev, discrete state and regime flags
   (define model-forms
     `((: (,gte float float) boolean)
       (define (,gte a b)
@@ -261,25 +264,25 @@
           (s64vector-set! out 1 (if c0 1 (if c1 0 (s64vector-ref r 1))))))))
   (define model-unit (make-crunch-unit 'd_model model-forms))
   (define method (erk-method dopri5 kernel: 'rcl))
-  (define (salt-context)
+  (define (model-context)
     (map (lambda (name) (list name 'f64vector (make-f64vector 0))) '(p fld ext extev)))
   (define (resp name) `(,name time: tv state: y thresholds: e disc: d regime: r out: out))
   ;; the three models, as new model objects
   (define (models)
     `((vdp . ,(make-crunch-hybrid-model
                n: 2 unit: model-unit rhs: '(vdp_rhs time: tv state: y disc: d regime: r out: dy)
-               context: (salt-context)))
+               context: (model-context)))
       (iaf . ,(make-crunch-hybrid-model
                n: 1 nev: 1 unit: model-unit rhs: '(iaf_rhs time: tv state: y disc: d regime: r out: dy)
                cond: (resp 'iaf_cond) pos: (resp 'iaf_pos) neg: (resp 'copy_neg)
-               context: (salt-context)))
+               context: (model-context)))
       (iafrefr . ,(make-crunch-hybrid-model
                    n: 1 nev: 2 nd: 1 nr: 2 unit: model-unit
                    rhs: '(refr_rhs time: tv state: y disc: d regime: r out: dy)
                    cond: (resp 'refr_cond) pos: (resp 'iaf_pos) neg: (resp 'copy_neg)
                    dsc: '(refr_dsc time: tv state: y thresholds: e disc: d out: out)
                    regime: '(refr_regime thresholds: e regime: r out: out)
-                   context: (salt-context)))))
+                   context: (model-context)))))
   (define compiled-models (models))
   (define cache (create-temporary-directory))
   ;; (model y0 e0 d0 r0 scheme-model)

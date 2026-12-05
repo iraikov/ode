@@ -90,7 +90,7 @@
       (test-assert (format "iaf: spike times k T, max error ~a" (max-error ts (map (lambda (k) (* (+ k 1) T)) (iota (length ts)))))
                    (< (max-error ts (map (lambda (k) (* (+ k 1) T)) (iota (length ts)))) 1e-7))
       ;; the phase-cycle driver locates the same spikes
-      (let ((eng (make-salt-engine iaf-model (erk-method dopri5 kernel: 'rcl) abstol: 1e-10 reltol: 1e-10)))
+      (let ((eng (make-rcl-engine iaf-model (erk-method dopri5 kernel: 'rcl) abstol: 1e-10 reltol: 1e-10)))
         (let-values (((step sch) (make-hybrid-integral iaf-model engine: eng)))
           (let ((pc '()))
             (hybrid-run step sch (make-hybrid-state iaf-model sch 0.0 (f64vector iaf-vreset) 0.001) 150.0

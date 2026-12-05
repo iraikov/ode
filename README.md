@@ -63,7 +63,7 @@ or, from a checkout, `chicken-install` in this directory.
 | `ode-erk` | Explicit Runge-Kutta stepper (`make-erk-stepper`) |
 | `ode-problem` | The problem protocol, and problems given by Scheme procedures (`make-ode-problem`) |
 | `ode-method` | Methods made from tableaus (`erk-method`), and steppers bound to problems (`method-stepper`) |
-| `ode-control` | Step-size controllers (PI, I) and error norms |
+| `ode-control` | Step-size controllers (PI, I, and Soderlind's digital filters such as H211b and H312PID) and error norms |
 | `ode-events` | Tolerant comparisons, crossing classification, root finders (Brent, Illinois, secant, bisection), event locator |
 | `ode-solver` | Initial value problem solver (`make-ode-solver`) |
 | `ode-step-scheduler` | The step-scheduler IR: flat-step and phase-cycle schedulers |
@@ -85,6 +85,7 @@ The `examples` directory holds runnable programs; run each with
 | `hybrid-iaf.scm` | An integrate-and-fire neuron on the phase-cycle driver and on `hybrid-solve` |
 | `crunch-hybrid-iaf.scm` | The same neuron written in CRUNCH, on the compiled driver |
 | `crunch-units.scm` | CRUNCH units, references between them, and linking |
+| `controllers.scm` | Step-size controllers, including digital filters, on Van der Pol with mu = 20 |
 
 ### Solving an initial value problem
 
@@ -248,14 +249,13 @@ compare against references:
 
 - exact order conditions of every tableau;
 - ARKODE results;
-- salt's SML runtime (rk.sml steps, findroot, dynamics.sml
-  trajectories, bit for bit);
+- salt's SML runtime (rk.sml steps, findroot, dynamics.sml trajectories);
 - closed-form event times.
 
-The generated stepper and compiled driver are compared bit for bit
-with their Scheme counterparts. The programs that regenerate the
-reference data are in `tests/oracle/`; they need MLton or SUNDIALS,
-but the tests do not.
+The generated stepper and compiled driver are compared with their
+Scheme counterparts. The programs that regenerate the reference data
+are in `tests/oracle/`; they need MLton or SUNDIALS, but the tests do
+not.
 
 ## Status
 
@@ -265,6 +265,15 @@ in CRUNCH units; its interfaces differ from those of 0.1.
 Implicit solvers (SDIRK/ESDIRK, Radau IIA, linear solvers and
 Jacobians) are planned next; the stepper and solver interfaces may
 change when they are added.
+
+## Acknowledgments
+
+The rational coefficient list (RCL) representation of tableaus, used
+by the `'rcl` kernel, is based on Uwe Hollerbach's Haskell package
+[rungekutta](https://hackage.haskell.org/package/rungekutta-1.0.2).
+There, each list of coefficients is stored as a common denominator and
+a list of integer numerators, so that a weighted sum of stages needs
+only one scaling at the end.
 
 ## License
 

@@ -30,9 +30,9 @@
 ;;;;   'fast  make-erk-stepper: each stage value, the new solution and the
 ;;;;          error estimate are y + h sum_j a_ij k_j accumulated from 0.0
 ;;;;          over the nonzero coefficients; FSAL reuse of the last stage.
-;;;;   'rcl   make-rcl-stepper: the common-denominator form of rk.sml (sums
-;;;;          from the first nonzero numerator, scaled by h/d at the end),
-;;;;          every stage evaluated, rk.sml's dense output and error scaling.
+;;;;   'rcl   make-rcl-stepper: rational coefficient lists (sums from the
+;;;;          first nonzero numerator, scaled by h/d at the end), every stage
+;;;;          evaluated, its dense output and its error scaling.
 ;;;;
 ;;;; Kernels of a stepper (all arguments are f64vectors; the context
 ;;;; arguments follow):
@@ -45,7 +45,7 @@
 ;;;;               sc = (t0 h theta); fend is f at the end of the step, used
 ;;;;               by the cubic Hermite fallback of a tableau without a
 ;;;;               continuous extension.
-;;;;   salt-error  (sc err k_s), 'rcl only; sc = (abstol reltol).
+;;;;   scale-error (sc err k_s), 'rcl only; sc = (abstol reltol).
 ;;;;
 ;;;; Every loop runs over the length of y, so one stepper serves any
 ;;;; dimension.
@@ -190,8 +190,9 @@
   ;;;; The 'rcl kernel
   ;;;; ------------------------------------------------------------
 
-  ;; rk.sml's k_sum on component c: acc from 0.0, n k + acc per nonzero
-  ;; numerator (k + acc when n = 1), then (h/d) acc.  ns pairs with k_1, k_2, ...
+  ;; The weighted sum of stages on component c for one RCL row (d . ns):
+  ;; acc from 0.0, n k + acc per nonzero numerator (k + acc when n = 1),
+  ;; then (h/d) acc.  ns pairs with k_1, k_2, ...
   (define (rcl-ksum rcl)
     (let ((d (car rcl)) (ns (cdr rcl)))
       `(* (/ h ,(lit d))
@@ -248,7 +249,8 @@
                      ,(component-loop
                        ;; stages with a nonzero weight, summed from the last
                        ;; one down (addition is commutative, so starting the
-                       ;; sum at the last term gives rk.sml's first two-term sum)
+                       ;; sum at the last term gives make-rcl-stepper's first
+                       ;; two-term sum)
                        (let loop ((i (- rows 1)) (acc 'none))
                          (if (< i 0)
                              `(f64vector-set! out c (+ ,(ref 'y0) ,(car acc)))
@@ -265,7 +267,7 @@
                                                           (if ,(cadr acc) (+ ,term ,(car acc)) ,term)))
                                            (,have-name (or ,(cadr acc) (not (= ,bsum 0.0)))))
                                       ,(loop (- i 1) (list acc-name have-name))))))))))))))
-      (define salt-error
+      (define scale-error
         `(define (,(caddr names) sc err klast)
            (let ((abstol (f64vector-ref sc 0)) (reltol (f64vector-ref sc 1)))
              (let ((n (f64vector-length err)))
@@ -277,7 +279,7 @@
                                (map (lambda (k) 'f64vector) ks) '(f64vector f64vector)))
             (cons dense-kernel (append '(f64vector f64vector f64vector f64vector)
                                        (map (lambda (k) 'f64vector) ks) '(f64vector)))
-            (cons salt-error '(f64vector f64vector f64vector)))))
+            (cons scale-error '(f64vector f64vector f64vector)))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Entry point
@@ -285,8 +287,8 @@
 
   ;; The kernels of a stepper for the explicit tableau tab, as (values
   ;; unit install): a CRUNCH unit (ode-crunch) defining the local names
-  ;; step, dense and (for 'rcl) salt_error, and an alist from step, dense
-  ;; and salt-error to references to those kernels.
+  ;; step, dense and (for 'rcl) scale_error, and an alist from step, dense
+  ;; and scale-error to references to those kernels.
   ;;
   ;;   kernel      'fast or 'rcl (see the module header)
   ;;   unit        the name of the unit; <tableau>_<kernel> by default
@@ -298,7 +300,7 @@
   (define (tableau->crunch tab #!key (kernel 'fast) (unit #f) rhs-call (extra-args '()))
     (unless (tableau-explicit? tab)
       (error 'tableau->crunch "tableau is not explicit" (tableau-name tab)))
-    (let* ((names '(step dense salt_error))
+    (let* ((names '(step dense scale_error))
            (extra (map car extra-args))
            (extra-types (map cdr extra-args))
            (kernels (case kernel
@@ -310,20 +312,20 @@
                (append-map (lambda (k)
                              (let* ((def (car k))
                                     (name (caadr def))
-                                    (salt-error? (eq? name 'salt_error)))
-                               (list `(: (,name ,@(cdr k) ,@(if salt-error? '() extra-types)) void) def)))
+                                    (scale-error? (eq? name 'scale_error)))
+                               (list `(: (,name ,@(cdr k) ,@(if scale-error? '() extra-types)) void) def)))
                            kernels))))
       (values
        u
        (append (list (cons 'step (unit-ref u 'step)) (cons 'dense (unit-ref u 'dense)))
-               (if (eq? kernel 'rcl) (list (cons 'salt-error (unit-ref u 'salt_error))) '())))))
+               (if (eq? kernel 'rcl) (list (cons 'scale-error (unit-ref u 'scale_error))) '())))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Stepper over compiled kernels
   ;;;; ------------------------------------------------------------
 
   ;; A stepper (the protocol of ode-erk) for tableau tab on f64vectors of
-  ;; dimension n, over kernels, an alist from step, dense and salt-error to
+  ;; dimension n, over kernels, an alist from step, dense and scale-error to
   ;; the procedures of a module holding the stepper generated for tab and
   ;; kernel (method->crunch).  extra is a procedure of no arguments returning the
   ;; list of extra arguments to pass to the kernels.  The right-hand side is
@@ -335,7 +337,7 @@
     (let* ((s (tableau-stages tab))
            (step (alist-ref 'step kernels))
            (dense (alist-ref 'dense kernels))
-           (salt-error (alist-ref 'salt-error kernels))
+           (scale-error (alist-ref 'scale-error kernels))
            (fsal (and (eq? kernel 'fast) (tableau-fsal? tab)))
            (has-dense (and (tableau-dense tab) #t))
            (has-error (and (tableau-bhat tab) #t))
@@ -345,9 +347,10 @@
            (dummy-err (make-f64vector n 0.0)) (f1 (make-f64vector n 0.0))
            (sc (make-f64vector 4 0.0)) (dsc (make-f64vector 3 0.0)) (esc (make-f64vector 2 0.0))
            (vs (make-f64-vspace n))
-           (k1-valid #f) (fsal-pending #f) (f1-valid #f))
+           (cache (make-stepper-cache #f #f #f)))
       (define (copy! dst src)
         (do ((i 0 (fx+ i 1))) ((fx= i n)) (f64vector-set! dst i (f64vector-ref src i))))
+      (define (copy v) (let ((w (make-f64vector n 0.0))) (copy! w v) w))
       (object
        ((stepper? self) #t)
        ((stepper-name self) (tableau-name tab))
@@ -360,45 +363,44 @@
        ((stepper-k1 self) (car ks))
 
        ((stepper-step! self t y h ynew err)
-        (let ((mode (cond ((eq? kernel 'rcl) 0.0)
-                          (fsal-pending (set! fsal-pending #f) 2.0)
-                          (k1-valid 1.0)
-                          (else 0.0))))
+        ;; mode 0 evaluates k_1, 1 reuses it, 2 copies the last stage into
+        ;; it; the 'rcl kernel evaluates every stage
+        (let* ((how (stepper-cache-first-stage! cache))
+               (mode (cond ((eq? kernel 'rcl) 0.0)
+                           ((eq? how 'copy) 2.0)
+                           ((eq? how 'reuse) 1.0)
+                           (else 0.0))))
           (f64vector-set! sc 0 t) (f64vector-set! sc 1 h) (f64vector-set! sc 2 mode)
           (f64vector-set! sc 3 (if err 1.0 0.0))
           (apply step sc y ynew (or err dummy-err) (append ks (list ytmp tvs) (extra)))
-          (set! k1-valid #t)
-          (set! f1-valid #f)
-          (cond ((eq? kernel 'rcl) s)
-                ((fp= mode 0.0) s)
-                (else (fx- s 1)))))
+          (if (fp= mode 0.0) s (fx- s 1))))
 
        ((stepper-accept! self)
-        (unless (eq? kernel 'rcl)
-          (set! k1-valid #f)
-          (when fsal (set! fsal-pending #t))))
+        (unless (eq? kernel 'rcl) (stepper-cache-accept! cache fsal)))
 
-       ((stepper-invalidate! self)
-        (set! k1-valid #f)
-        (set! fsal-pending #f))
+       ((stepper-invalidate! self) (stepper-cache-invalidate! cache))
+
+       ((stepper-state self) (stepper-cache-snapshot cache copy (car ks) klast f1))
+       ((stepper-set-state! self snapshot) (stepper-cache-restore! cache snapshot copy! (car ks) klast f1))
 
        ((stepper-dense! self theta t0 h y0 y1 out)
-        (let ((nfe (if (or (eq? kernel 'rcl) has-dense fsal f1-valid (fp= theta 0.0) (fp= theta 1.0))
+        (let ((nfe (if (or (eq? kernel 'rcl) has-dense fsal (stepper-cache-f1-valid? cache)
+                           (fp= theta 0.0) (fp= theta 1.0))
                        0
                        (begin
                          (unless rhs
                            (error 'stepper-dense! "the Hermite fallback needs the rhs: of make-crunch-stepper"
                                   (tableau-name tab)))
-                         (rhs (fp+ t0 h) y1 f1) (set! f1-valid #t) 1))))
+                         (rhs (fp+ t0 h) y1 f1) (stepper-cache-f1-valid-set! cache #t) 1))))
           (f64vector-set! dsc 0 t0) (f64vector-set! dsc 1 h) (f64vector-set! dsc 2 theta)
           (apply dense dsc y0 y1 out (append ks (list (if fsal klast f1)) (extra)))
           nfe))
 
-       ((stepper-salt-error! self err abstol reltol)
-        (unless salt-error
-          (error 'stepper-salt-error! "only the rcl kernel scales errors as rk.sml does"))
+       ((stepper-scale-error! self err abstol reltol)
+        (unless scale-error
+          (error 'stepper-scale-error! "only the rcl kernel scales its error estimate"))
         (f64vector-set! esc 0 abstol) (f64vector-set! esc 1 reltol)
-        (salt-error esc err klast)
+        (scale-error esc err klast)
         err))))
 
   ;;;; ------------------------------------------------------------
@@ -420,7 +422,7 @@
   ;;   names     the context arguments, in order, and their types
   ;;   types
   ;;   values    a vector of the current context values
-  ;;   discrete  a vector of the current discrete state and regime flags
+  ;;   discrete  the current discrete state and regime flags (a discrete-state)
   ;;   compiled  alist from kernel keys to compiled kernels, after linking
   ;;   links     alist from methods to the kernels of their steppers
   ;;   options   the keyword arguments of the last crunch-link, for links
@@ -430,8 +432,8 @@
     crunch-spec?
     (n spec-n) (unit spec-unit) (kspecs spec-kspecs)
     (names spec-names) (types spec-types) (values spec-values) (discrete spec-discrete)
-    (compiled spec-compiled set-spec-compiled!) (links spec-links set-spec-links!)
-    (options spec-options set-spec-options!))
+    (compiled spec-compiled spec-compiled-set!) (links spec-links spec-links-set!)
+    (options spec-options spec-options-set!))
 
   (define (spec-kspec spec key)
     (or (find (lambda (k) (eq? (kspec-key k) key)) (spec-kspecs spec))
@@ -533,7 +535,8 @@
       (unless (= (length names) (length (delete-duplicates names eq?)))
         (error 'make-crunch-problem "context names must be distinct" names))
       (let ((spec (make-crunch-spec n unit kspecs names types (list->vector (map caddr context))
-                                    (vector (make-f64vector 0) (make-s64vector 0)) '() '() '())))
+                                    (make-discrete-state (make-f64vector 0) (make-s64vector 0))
+                                    '() '() '())))
         (object
          ((problem? self) #t)
          ((crunch-problem? self) #t)
@@ -568,8 +571,7 @@
     (let ((spec (spec-of 'crunch-problem-set-discrete! p)))
       (unless (and (f64vector? d) (s64vector? r))
         (error 'crunch-problem-set-discrete! "d is an f64vector and r an s64vector" d r))
-      (vector-set! (spec-discrete spec) 0 d)
-      (vector-set! (spec-discrete spec) 1 r)))
+      (discrete-state-set! (spec-discrete spec) d r)))
 
   ;; The keyword arguments of the last crunch-link of p (backend,
   ;; cache-directory, csc and on-failure), which links made on first use
@@ -602,8 +604,8 @@
 
   (define (stepper-arg-value spec a)
     (case (car a)
-      ((disc) (vector-ref (spec-discrete spec) 0))
-      ((regime) (vector-ref (spec-discrete spec) 1))
+      ((disc) (discrete-state-d (spec-discrete spec)))
+      ((regime) (discrete-state-r (spec-discrete spec)))
       (else (vector-ref (spec-values spec) (list-index (lambda (x) (eq? x (cdr a))) (spec-names spec))))))
 
   (define (stepper-arg-type spec a)
@@ -669,7 +671,7 @@
           (discrete (spec-discrete spec)))
       (lambda (t y out)
         (f64vector-set! tv 0 t)
-        (f tv y out (vector-ref discrete 0) (vector-ref discrete 1)))))
+        (f tv y out (discrete-state-d discrete) (discrete-state-r discrete)))))
 
   ;; The name of a stepper argument inside the generated kernels, distinct
   ;; from the kernels' own variables.
@@ -688,7 +690,7 @@
   ;; unit install): a unit defining its kernels, which call p's
   ;; right-hand side by reference and take the stepper arguments
   ;; (crunch-problem-stepper-args) after their own, and an alist from
-  ;; step, dense and (for 'rcl) salt-error to references to them.
+  ;; step, dense and (for 'rcl) scale-error to references to them.
   (define (method->crunch m p)
     (let* ((spec (spec-of 'method->crunch p))
            (args (stepper-args spec)))
@@ -749,11 +751,11 @@
           (crunch-compile-module module backend: backend cache-directory: cache-directory
                                  csc: csc on-failure: on-failure)
         (for-each (lambda (spec)
-                    (set-spec-options! spec (list backend: backend cache-directory: cache-directory
+                    (spec-options-set! spec (list backend: backend cache-directory: cache-directory
                                                   csc: csc on-failure: on-failure)))
                   specs)
         (for-each (lambda (spec i)
-                    (set-spec-compiled! spec (map (lambda (k)
+                    (spec-compiled-set! spec (map (lambda (k)
                                                     (cons (kspec-key k)
                                                           (alist-ref (list 'kernel i (kspec-key k)) K equal?)))
                                                   (spec-kspecs spec))))
@@ -766,7 +768,7 @@
                                          (and (pair? (car e)) (eq? (caar e) name)
                                               (cons (cadar e) (cdr e))))
                                        K)))
-             (set-spec-links! spec (cons (cons (car pr) kernels)
+             (spec-links-set! spec (cons (cons (car pr) kernels)
                                          (remove (lambda (e) (same-method? (car e) (car pr)))
                                                  (spec-links spec))))))
          pairs)

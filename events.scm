@@ -5,19 +5,17 @@
 ;;;; threshold crossings over a step, location of a crossing on a step's
 ;;;; interpolant, and root finders.
 ;;;;
-;;;; The classification and location procedures follow the runtime of
-;;;; salt's SML backend (sml-lib/dynamics) operation by operation, so
-;;;; that a driver built on them reproduces that runtime's results
-;;;; exactly.  A threshold condition is a real number; a crossing is a
-;;;; change of sign from negative to non-negative over a step.  Values
-;;;; within float-eps of zero are treated as zero (fixthr!).
+;;;; A threshold condition is a real number; a crossing is a change of
+;;;; sign from negative to non-negative over a step.  Values within
+;;;; float-eps of zero are treated as zero (fixthr!).  Each procedure
+;;;; fixes the order of its floating-point operations, so that drivers
+;;;; built on them, in Scheme or compiled, give identical results.
 ;;;;
 ;;;; Root finders share the calling convention (finder f a b tol) and
 ;;;; return a point of [a, b] where f is within tol of zero:
 ;;;;
 ;;;;   brent      Brent's method (inverse quadratic interpolation,
-;;;;              secant and bisection steps), as in salt's
-;;;;              sml-lib/findroot.
+;;;;              secant and bisection steps).
 ;;;;   illinois   regula falsi with the Illinois modification.
 ;;;;
 ;;;; An event locator (make-event-locator) finds, for a general solver,

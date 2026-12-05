@@ -2,11 +2,12 @@
 ;;;;
 ;;;; A catalog of Butcher tableaus.
 ;;;;
-;;;; Each entry is a define-tableau form, validated in exact arithmetic
-;;;; when this module is loaded: row sums, order conditions for b and
-;;;; for the embedded weights, and the dense output conditions.
+;;;; Each entry is a define-tableau form, which is validated in exact
+;;;; arithmetic when this module is loaded: row sums, order conditions
+;;;; for b and for the embedded weights, and the dense output
+;;;; conditions.
 ;;;;
-;;;; Sources.  Definitions are from Hairer, Norsett and Wanner,
+;;;; Sources:  Definitions are from Hairer, Norsett and Wanner,
 ;;;; Solving Ordinary Differential Equations I (2nd ed., 1993), and
 ;;;; Owren and Zennaro, Derivation of efficient, continuous, explicit
 ;;;; Runge-Kutta methods, SIAM J. Sci. Stat. Comput. 13 (1992).  The
@@ -15,7 +16,7 @@
 ;;;; Solving Ordinary Differential Equations II (2nd ed., 1996),
 ;;;; section IV.5.
 ;;;;
-;;;; Naming.  b is always the propagated solution and order its order;
+;;;; Naming:  b is always the propagated solution and order its order;
 ;;;; bhat is the error-estimating solution, which may be of lower order
 ;;;; (most pairs) or higher order (Runge-Kutta-Norsett 3(4), Fehlberg
 ;;;; 7(8), Runge-Kutta-Fehlberg 4(5)), exactly as the source libraries
@@ -108,8 +109,8 @@
     (b 37/225 44/117 0 448/975)
     (bhat 25/162 32/135 256/567 0 11/70))
 
-  ;; DOPRI5 (Hairer, Norsett and Wanner, table II.5.2), with the
-  ;; continuous extension of order 4 used by salt's cerkdp.
+  ;; DOPRI5 (Hairer, Norsett and Wanner, table II.5.2), with a
+  ;; continuous extension of order 4.
   (define-tableau dopri5
     (title "Dormand-Prince 5(4)")
     (order 5) (embedded-order 4)
