@@ -2,4 +2,4 @@
 (repo git "git://github.com/iraikov/{egg-name}.git")
 (uri targz "https://github.com/iraikov/{egg-name}/tarball/{egg-release}")
 
-(release "0.1")
+(release "0.2")
