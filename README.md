@@ -67,7 +67,7 @@ or, from a checkout, `chicken-install` in this directory.
 | `ode-events` | Tolerant comparisons, crossing classification, root finders (Brent, Illinois, secant, bisection), event locator |
 | `ode-solver` | Initial value problem solver (`make-ode-solver`) |
 | `ode-step-scheduler` | The step-scheduler IR: flat-step and phase-cycle schedulers |
-| `ode-hybrid` | Hybrid models (`make-hybrid-model`), the Scheme driver (`make-hybrid-integral`, `hybrid-run`), and `hybrid-solve` on the general solver |
+| `ode-hybrid` | Hybrid models (`make-hybrid-model`), the low-level phase-cycle driver (`make-hybrid-integral`, `hybrid-run`), and the high-level `hybrid-solve` on the general solver |
 | `ode-crunch` | CRUNCH units (`crunch-unit`, `unit-ref`), linking, compiling, caching and loading generated modules |
 | `ode-codegen` | Problems written in CRUNCH (`make-crunch-problem`), steppers generated for them (`method->crunch`, `crunch-link`) |
 | `ode-crunch-hybrid` | Hybrid models written in CRUNCH (`make-crunch-hybrid-model`), step schedulers compiled to native code (`crunch-hybrid-link`) and their run contexts |
@@ -86,6 +86,8 @@ The `examples` directory holds runnable programs; run each with
 | `crunch-hybrid-iaf.scm` | The same neuron written in CRUNCH, on the compiled driver |
 | `crunch-units.scm` | CRUNCH units, references between them, and linking |
 | `controllers.scm` | Step-size controllers, including digital filters, on Van der Pol with mu = 20 |
+| `pinsky-rinzel.scm` | The Pinsky-Rinzel two-compartment CA3 neuron, with somatic spikes located as solver events and grouped into bursts |
+| `izhfs.scm` | Izhikevich's fast-spiking interneuron as a hybrid model, on the phase-cycle driver and on `hybrid-solve` |
 
 ### Solving an initial value problem
 
@@ -181,6 +183,92 @@ is reset to -65 when it reaches 25.
 A hybrid model is also a problem for its continuous part, so
 `hybrid-solve` integrates it with any method:
 `(hybrid-solve iaf (erk-method dopri5) 0.0 (f64vector vreset) 50.0)`.
+
+### Two interfaces to hybrid integration
+
+`ode-hybrid` integrates a hybrid model through two interfaces.
+
+- **`hybrid-solve` is the high-level interface.** It integrates from t0
+  to tend with the general solver (`ode-solver`) and its event
+  location. At each event it applies the model's responses, updates
+  the discrete state and regime flags, and restarts the solver from
+  the new state. It accepts any method, and returns the final state and
+  the list of events; an optional `on-event` procedure is called after
+  each event.
+- **The phase-cycle driver (`make-hybrid-integral`, `hybrid-run`) is
+  the low-level interface.** It gives access to the operational states
+  of the integration. Each call of its step procedure performs one
+  phase of the cycle (`before`, a trial `step`, the response in
+  `found`, the probe step in `after`) and returns a new hybrid state:
+  a record of the time, the continuous state, the threshold values,
+  the controller state and the current phase, read with
+  `hybrid-state-ref`. A program can examine every state, stop and
+  resume at any phase, and replace the primitives of the cycle by
+  passing its own engine; `make-rcl-engine` builds the default one.
+  This makes the driver suitable for analysing the integration itself
+  and for custom extensions, and it is the interface that is compiled
+  to native code (next section).
+
+The two interfaces have different default tolerances (reltol 1e-3 for
+`make-rcl-engine`, rtol 1e-8 for `hybrid-solve`); give both the same
+tolerances to compare them.
+
+As an example, a fast-spiking interneuron in the form of Izhikevich's
+simple model, with v in mV and t in ms: v is reset to c when it reaches
+vpeak, and u relaxes to a cubic function of v.
+
+```scheme
+(import srfi-4 (chicken format) (only srfi-1 last)
+        ode-tableau-catalog ode-method ode-events ode-hybrid)
+
+(define C 20.0) (define k 1.0) (define vr -55.0) (define vt -40.0)
+(define vpeak 25.0) (define c -45.0)
+(define a 0.2) (define b 0.025) (define vb -55.0) (define I 400.0)
+(define rtol 1e-8) (define atol 1e-10)
+
+(define (U v) (let ((x (- v vb))) (* b x x x)))
+
+(define izhfs
+  (make-hybrid-model
+   n: 2 nev: 1
+   rhs: (lambda (t y d r ydot)
+          (let ((v (f64vector-ref y 0)) (u (f64vector-ref y 1)))
+            (f64vector-set! ydot 0 (/ (+ (* k (- v vr) (- v vt)) (- u) I) C))
+            (f64vector-set! ydot 1 (* a (- (U v) u)))))
+   cond: (lambda (t y e d r eout)
+           (f64vector-set! eout 0 (- (f64vector-ref y 0) vpeak))
+           eout)
+   pos: (lambda (t y e d r yout)
+          (f64vector-set! yout 0 (if (signal-gte (f64vector-ref e 0) 0.0) c (f64vector-ref y 0)))
+          (f64vector-set! yout 1 (f64vector-ref y 1))
+          yout)))
+
+(define y0 (f64vector -65.0 (* b -65.0)))
+
+;; High level: the events, as (t . root-info)
+(let-values (((y d r events)
+              (hybrid-solve izhfs (erk-method dopri5) 0.0 y0 100.0 rtol: rtol atol: atol)))
+  (printf "~a spikes, the last at ~a ms~%" (length events) (car (last events))))
+
+;; Low level: the number of states in each phase of the cycle
+(let-values (((step sch)
+              (make-hybrid-integral
+               izhfs engine: (make-rcl-engine izhfs (erk-method dopri5 kernel: 'rcl)
+                                              reltol: rtol abstol: atol))))
+  (let ((counts (map (lambda (tag) (cons tag 0)) '(before step found after))))
+    (hybrid-run step sch (make-hybrid-state izhfs sch 0.0 y0 0.001) 100.0
+                on-state: (lambda (st)
+                            (let ((p (assq (hybrid-root-tag (hybrid-state-ref sch st 'root))
+                                           counts)))
+                              (set-cdr! p (+ (cdr p) 1)))))
+    (printf "states per phase: ~a~%" counts)))
+```
+
+This prints 16 spikes, the last at 98.29 ms, and 986 `before`, 1002
+`step`, 16 `found` and 16 `after` states: one response and one probe
+step per spike, and one extra trial step per spike to finish the part
+of a step that the spike cut short. `examples/izhfs.scm` prints the
+spike times from both interfaces.
 
 ### A compiled hybrid driver
 
