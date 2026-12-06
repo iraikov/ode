@@ -22,17 +22,26 @@
 ;;;;
 ;;;; Two kernels share this protocol:
 ;;;;
-;;;;   - make-erk-stepper: the general kernel.  Each stage value, the new
-;;;;     solution and the error estimate are one linear combination over
-;;;;     the nonzero coefficients (vspace-lincomb!), on any vector space.
+;;;;   - make-erk-stepper: the floating-point ('float) kernel.  Each stage
+;;;;     value, the new solution and the error estimate are one linear
+;;;;     combination over the nonzero coefficients, each rounded to a
+;;;;     flonum (vspace-lincomb!), on any vector space.
 ;;;;
 ;;;;   - make-rcl-stepper: the rational coefficient list (RCL) kernel.
 ;;;;     Each row of coefficients is a common denominator d and a list of
 ;;;;     numerators; a sum is accumulated from its first nonzero term and
 ;;;;     scaled by h/d at the end, and the dense output is summed from the
-;;;;     last stage down.  Its error estimate can be scaled per component
-;;;;     (stepper-scale-error!).  It works on f64vectors only, and needs
-;;;;     a tableau with a continuous extension.
+;;;;     last stage down.  It works on f64vectors only, and needs a
+;;;;     tableau with a continuous extension.  Its last stage is reused
+;;;;     as the next first stage when the coefficient list of the last
+;;;;     row of A is that of b (summed in stage order).
+;;;;
+;;;; Both kernels reuse stages through the stepper cache: the first stage
+;;;; on a retry from the same point, and the last stage of a
+;;;; first-same-as-last method after stepper-accept!.
+;;;;
+;;;; On f64vectors, both kernels can scale their error estimate per
+;;;; component by the last stage (stepper-scale-error!).
 ;;;;
 ;;;; Dense output uses the tableau's continuous extension when it has
 ;;;; one, and otherwise cubic Hermite interpolation between (y_n, f_n)
@@ -43,7 +52,7 @@
   (stepper? stepper-name stepper-order stepper-embedded-order stepper-dense-order
    stepper-stages stepper-fsal? stepper-vspace
    stepper-step! stepper-accept! stepper-invalidate! stepper-dense!
-   stepper-k1 stepper-scale-error! stepper-state stepper-set-state!
+   stepper-k1 stepper-scale-error! scale-error-by-stage! stepper-state stepper-set-state!
    stepper-cache? make-stepper-cache stepper-cache-k1-valid? stepper-cache-fsal-pending?
    stepper-cache-f1-valid? stepper-cache-f1-valid-set!
    stepper-cache-first-stage! stepper-cache-accept! stepper-cache-invalidate!
@@ -76,11 +85,13 @@
   ;; evaluations.
   (define-operation (stepper-step! st t y h ynew err))
 
-  ;; The last step was accepted: its last stage may be reused (FSAL).
-  (define-operation (stepper-accept! st))
+  ;; The last step was accepted: its last stage may be reused (FSAL).  A
+  ;; stepper that reuses no stage need not handle it.
+  (define-operation (stepper-accept! st) #t)
 
-  ;; Forget any reusable stage (after a discontinuity or a reset).
-  (define-operation (stepper-invalidate! st))
+  ;; Forget any reusable stage (after a discontinuity or a reset).  A
+  ;; stepper that reuses no stage need not handle it.
+  (define-operation (stepper-invalidate! st) #t)
 
   ;; Dense output of the last step taken: out := u(t0 + theta h), where
   ;; the step went from (t0, y0) to y1 with size h.  Only the Hermite
@@ -101,10 +112,18 @@
   ;; stepper of the same method and dimension.
   (define-operation (stepper-set-state! st snapshot))
 
-  ;; rcl kernel only: scales the error estimate in place,
-  ;; err_i := err_i * yscal_i with yscal_i = 1/(abstol + reltol |k_s,i| + 1e-30),
-  ;; k_s the last stage.  Returns err.
+  ;; Scales the error estimate of the last step in place by its last
+  ;; stage k_s (scale-error-by-stage!).  Returns err.  Only for steppers
+  ;; on f64vectors.
   (define-operation (stepper-scale-error! st err abstol reltol))
+
+  ;; err_i := err_i * yscal_i with yscal_i = 1/(abstol + reltol |k_i| + 1e-30),
+  ;; for f64vectors err and k.  Returns err.
+  (define (scale-error-by-stage! err k abstol reltol)
+    (let ((n (f64vector-length err)))
+      (do ((c 0 (fx+ c 1))) ((fx= c n) err)
+        (let ((yscal (fp/ 1.0 (fp+ (fp+ abstol (fp* reltol (fpabs (f64vector-ref k c)))) 1e-30))))
+          (f64vector-set! err c (fp* (f64vector-ref err c) yscal))))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Stepper cache
@@ -310,7 +329,10 @@
                  nfe))))
 
        ((stepper-scale-error! self err abstol reltol)
-        (error 'stepper-scale-error! "only the rcl kernel scales its error estimate")))))
+        (let ((klast (vector-ref ks (fx- s 1))))
+          (unless (and (f64vector? err) (f64vector? klast))
+            (error 'stepper-scale-error! "the error estimate is scaled only on f64vectors"))
+          (scale-error-by-stage! err klast abstol reltol))))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Rational coefficient list kernel
@@ -359,11 +381,14 @@
            (bs (rcl->pair (rcl-tableau-bs r)))
            (ds (and (rcl-tableau-ds r) (rcl->pair (rcl-tableau-ds r))))
            (ws (and (rcl-tableau-ws r) (list->vector (map rcl->pair (rcl-tableau-ws r)))))
-           (fsal (tableau-fsal? tab))
+           ;; the last stage is f at the new solution only when its row is
+           ;; summed exactly as the new solution is: the same coefficient
+           ;; list, in stage order
+           (fsal (and (tableau-fsal? tab) (eq? stage-order 'forward)
+                      (equal? (vector-ref as (fx- s 1)) bs)))
            (vs (make-f64-vspace n))
            (ks (list->vector (map (lambda (i) (make-f64vector n 0.0)) (iota s))))
            (ytmp (make-f64vector n 0.0))
-           ;; nothing is reused: every stage is evaluated at every step
            (cache (make-stepper-cache #f #f #f)))
       (unless ws
         (error 'make-rcl-stepper "the rcl kernel needs a tableau with a continuous extension"
@@ -379,10 +404,16 @@
        ((stepper-vspace self) vs)
        ((stepper-k1 self) (vector-ref ks 0))
 
-       ;; Every stage is evaluated (the last stage is never reused as the
-       ;; next step's first), stage i at t + c_i*h with y + the sum of row a_i.
+       ;; Stage i at t + c_i*h with y + the sum of row a_i.  The first
+       ;; stage is copied from the last one after an accepted step of a
+       ;; first-same-as-last method, kept on a retry, and evaluated
+       ;; otherwise (the stepper cache).
        ((stepper-step! self t y h ynew err)
-        (rhs! (fp+ t (fp* (f64vector-ref cs 0) h)) y (vector-ref ks 0))
+        (define how (stepper-cache-first-stage! cache))
+        (case how
+          ((copy) (f64vector-copy-into! (vector-ref ks 0) (vector-ref ks (fx- s 1))))
+          ((reuse) #t)
+          (else (rhs! (fp+ t (fp* (f64vector-ref cs 0) h)) y (vector-ref ks 0))))
         (do ((i 1 (fx+ i 1))) ((fx= i s))
           (let* ((row (vector-ref as i)) (d (car row)) (ns (cdr row)))
             (let ((kidx (if (eq? stage-order 'reverse)
@@ -396,21 +427,18 @@
         (when (and err ds)
           (do ((c 0 (fx+ c 1))) ((fx= c n))
             (f64vector-set! err c (rcl-ksum h (car ds) (cdr ds) ks c identity-index))))
-        s)
+        (if (eq? how 'evaluate) s (fx- s 1)))
 
-       ((stepper-accept! self) #t)
-       ((stepper-invalidate! self) #t)
-       ((stepper-state self) (stepper-cache-snapshot cache f64vector-copy #f #f #f))
+       ((stepper-accept! self) (stepper-cache-accept! cache fsal))
+       ((stepper-invalidate! self) (stepper-cache-invalidate! cache))
+       ((stepper-state self)
+        (stepper-cache-snapshot cache f64vector-copy (vector-ref ks 0) (vector-ref ks (fx- s 1)) #f))
        ((stepper-set-state! self snapshot)
-        (stepper-cache-restore! cache snapshot f64vector-copy-into! #f #f #f))
+        (stepper-cache-restore! cache snapshot f64vector-copy-into! (vector-ref ks 0) (vector-ref ks (fx- s 1)) #f))
 
        ;; err (the sum of the error row) times yscal per component.
        ((stepper-scale-error! self err abstol reltol)
-        (let ((klast (vector-ref ks (fx- s 1))))
-          (do ((c 0 (fx+ c 1))) ((fx= c n) err)
-            (let ((yscal (fp/ 1.0 (fp+ (fp+ abstol (fp* reltol (fpabs (f64vector-ref klast c))))
-                                       1e-30))))
-              (f64vector-set! err c (fp* (f64vector-ref err c) yscal))))))
+        (scale-error-by-stage! err (vector-ref ks (fx- s 1)) abstol reltol))
 
        ;; Dense output: thetas_p = pow(theta, p), p = 1 .. #rows;
        ;; per stage bsum = sum_p n_p theta_p accumulated from 0.0; the

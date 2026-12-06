@@ -12,7 +12,7 @@
 ;;;; model, integrated by the two drivers of ode-hybrid:
 ;;;;
 ;;;;   - the phase-cycle driver (make-hybrid-integral), which executes the
-;;;;     phase-cycle step scheduler with the rcl engine (make-rcl-engine)
+;;;;     phase-cycle step scheduler with the engine of make-phase-cycle-engine
 ;;;;     and the 'rcl kernel of DOPRI5;
 ;;;;   - hybrid-solve, on the general solver and its event location.
 ;;;;
@@ -21,9 +21,17 @@
 ;;;; and the second long while u settles from its initial value; after
 ;;;; that the neuron fires regularly, about every 6.58 ms.
 ;;;;
+;;;; Last, the phase-cycle driver integrates 1000 ms with other engine
+;;;; options: the 'float kernel (floating-point coefficients in place of
+;;;; rational coefficient lists), and the PI and H211b controllers.  For
+;;;; each, the number of spikes, the last spike time, the number of
+;;;; right-hand side evaluations and the run time (the best of three
+;;;; runs) are printed, with hybrid-solve's for comparison.
+;;;; crunch-izhfs.scm runs the same model compiled to native code.
+;;;;
 ;;;; Run with: csi -s examples/izhfs.scm
 
-(import srfi-4 (chicken format) ode-tableau-catalog ode-method ode-events ode-hybrid)
+(import srfi-4 (chicken format) (chicken time) ode-tableau-catalog ode-method ode-events ode-hybrid)
 
 (define C 20.0)                         ; capacitance (pF)
 (define k 1.0)                          ; gain of the quadratic term (nS/mV)
@@ -42,10 +50,13 @@
 
 (define (U v) (let ((x (- v vb))) (* b x x x)))
 
+(define rhs-evaluations 0)
+
 (define izhfs
   (make-hybrid-model
    n: 2 nev: 1
    rhs: (lambda (t y d r ydot)
+          (set! rhs-evaluations (+ rhs-evaluations 1))
           (let ((v (f64vector-ref y 0)) (u (f64vector-ref y 1)))
             (f64vector-set! ydot 0 (/ (+ (* k (- v vr) (- v vt)) (- u) I) C))
             (f64vector-set! ydot 1 (* a (- (U v) u)))))
@@ -71,7 +82,7 @@
 (printf "phase-cycle driver:~%")
 (let-values (((step sch)
               (make-hybrid-integral
-               izhfs engine: (make-rcl-engine izhfs (erk-method dopri5 kernel: 'rcl)
+               izhfs engine: (make-phase-cycle-engine izhfs (erk-method dopri5 kernel: 'rcl)
                                               reltol: rtol abstol: atol))))
   (let ((ts '()))
     (hybrid-run step sch (make-hybrid-state izhfs sch 0.0 (f64vector v0 u0) 0.001) t-end
@@ -84,3 +95,45 @@
 (let-values (((y d r events) (hybrid-solve izhfs (erk-method dopri5) 0.0 (f64vector v0 u0) t-end
                                             rtol: rtol atol: atol)))
   (report (map car events)))
+
+;; Engine options over a longer run.
+(define t-long 1000.0)
+
+;; Runs (thunk) three times, each from a zeroed evaluation count, and
+;; prints the number of spikes it returns, the last one, the evaluations
+;; and the best run time.
+(define (summary label thunk)
+  (let loop ((i 0) (best #f) (ts #f))
+    (if (< i 3)
+        (begin
+          (set! rhs-evaluations 0)
+          (let* ((t0 (current-process-milliseconds))
+                 (ts (thunk))
+                 (dt (- (current-process-milliseconds) t0)))
+            (loop (+ i 1) (if best (min best dt) dt) ts)))
+        (printf "  ~a ~a spikes, last at ~a ms, ~a evaluations, ~a ms~%"
+                label (length ts) (round4 (car (reverse ts))) rhs-evaluations best))))
+
+(printf "engine options, ~a ms:~%" t-long)
+(for-each
+ (lambda (kernel controller)
+   (summary (format "phase-cycle, ~a kernel, ~a controller:" kernel controller)
+            (lambda ()
+              (let-values (((step sch)
+                            (make-hybrid-integral
+                             izhfs engine: (make-phase-cycle-engine izhfs (erk-method dopri5 kernel: kernel)
+                                                                    controller: controller
+                                                                    reltol: rtol abstol: atol))))
+                (let ((ts '()))
+                  (hybrid-run step sch (make-hybrid-state izhfs sch 0.0 (f64vector v0 u0) 0.001) t-long
+                              on-state: (lambda (st)
+                                          (when (eq? (hybrid-root-tag (hybrid-state-ref sch st 'root)) 'found)
+                                            (set! ts (cons (hybrid-state-ref sch st 'x) ts)))))
+                  (reverse ts))))))
+ '(rcl float float float)
+ '(rcl rcl pi h211b))
+(summary "hybrid-solve:"
+         (lambda ()
+           (let-values (((y d r events) (hybrid-solve izhfs (erk-method dopri5) 0.0 (f64vector v0 u0) t-long
+                                                      rtol: rtol atol: atol)))
+             (map car events))))

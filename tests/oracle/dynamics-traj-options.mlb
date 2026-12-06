@@ -1,0 +1,72 @@
+(* Trajectory oracle for other steppers and controllers: runs salt's
+   dynamics.sml driver on the vdp, iaf, iafrefr and forced models of salt's
+   mlton-check directory, with the rcl and the fast DOPRI5 stepper, and
+   prints every state.  Build with tests/oracle/regenerate.sh. *)
+$(SML_LIB)/basis/basis.mlb
+$(SML_LIB)/smlnj-lib/Util/smlnj-lib.mlb
+$(SML_LIB)/basis/unsafe.mlb
+
+$(RK_LIB)/rk.mlb
+$(RK_LIB)/crk.mlb
+$(DYNAMICS_LIB)/dynamics.mlb
+$(PRIOQ_LIB)/prioq.mlb
+
+structure Dynamics = FunctionalHybridDynamics
+
+local
+        $(STATE_LIB)/state.sml
+in
+        structure BoolArrayState
+        structure RealArrayState
+end
+
+local
+        $(MODEL_LIB)/model.sig
+        $(MODEL_LIB)/prelude.sml
+in
+        signature MODEL
+        functor ModelPreludeFn
+end
+
+local
+        $(MLTON_CHECK)/vdp.sml
+in
+        structure VdpModel = Model
+end
+local
+        $(MLTON_CHECK)/vdp_fdp.sml
+in
+        structure VdpFdpModel = Model
+end
+local
+        $(MLTON_CHECK)/iaf.sml
+in
+        structure IafModel = Model
+end
+local
+        $(MLTON_CHECK)/iaf_fdp.sml
+in
+        structure IafFdpModel = Model
+end
+local
+        $(MLTON_CHECK)/iafrefr.sml
+in
+        structure IafrefrModel = Model
+end
+local
+        $(MLTON_CHECK)/iafrefr_fdp.sml
+in
+        structure IafrefrFdpModel = Model
+end
+local
+        $(MLTON_CHECK)/forced.sml
+in
+        structure ForcedModel = Model
+end
+local
+        $(MLTON_CHECK)/forced_fdp.sml
+in
+        structure ForcedFdpModel = Model
+end
+
+dynamics-traj-options.sml

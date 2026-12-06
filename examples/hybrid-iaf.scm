@@ -9,8 +9,8 @@
 ;;;; integrated by the two drivers of ode-hybrid:
 ;;;;
 ;;;;   - the phase-cycle driver (make-hybrid-integral), which executes the
-;;;;     phase-cycle step scheduler with the rcl engine and the 'rcl
-;;;;     kernel of DOPRI5;
+;;;;     phase-cycle step scheduler with the engine of make-phase-cycle-engine
+;;;;     and the 'rcl kernel of DOPRI5;
 ;;;;   - hybrid-solve, on the general solver and its event location.
 ;;;;
 ;;;; Both print the spike times.

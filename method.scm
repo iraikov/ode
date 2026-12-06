@@ -5,11 +5,16 @@
 ;;;; to a problem (ode-problem) gives a stepper (ode-erk's protocol) whose
 ;;;; right-hand side is the problem's.
 ;;;;
-;;;; An explicit Runge-Kutta method has one of two kernels (see ode-erk):
+;;;; An explicit Runge-Kutta method has one of two kernels (see ode-erk),
+;;;; named after how they represent the coefficients:
 ;;;;
-;;;;   'fast  make-erk-stepper's linear combinations, on any vector space;
-;;;;   'rcl   make-rcl-stepper's rational coefficient list arithmetic, on
-;;;;          f64vectors; the tableau needs a continuous extension.
+;;;;   'float  each coefficient rounded to a flonum, each sum one linear
+;;;;           combination (make-erk-stepper), on any vector space;
+;;;;   'rcl    rational coefficient lists, integer numerators over a common
+;;;;           denominator (make-rcl-stepper), on f64vectors; the tableau
+;;;;           needs a continuous extension.
+;;;;
+;;;; Both reuse stages between steps in the same way.
 
 (module ode-method
 
@@ -22,15 +27,15 @@
     (ERK (tab tableau?) (kernel symbol?)))
 
   ;; The explicit Runge-Kutta method of tableau tab with the given kernel.
-  (define (erk-method tab #!key (kernel 'fast))
+  (define (erk-method tab #!key (kernel 'float))
     (unless (tableau-explicit? tab)
       (error 'erk-method "tableau is not explicit" (tableau-name tab)))
     (case kernel
-      ((fast) #t)
+      ((float) #t)
       ((rcl) (unless (tableau-dense tab)
                (error 'erk-method "the 'rcl kernel needs a tableau with dense output"
                       (tableau-name tab))))
-      (else (error 'erk-method "kernel must be 'fast or 'rcl" kernel)))
+      (else (error 'erk-method "kernel must be 'float or 'rcl" kernel)))
     (ERK tab kernel))
 
   (define (method-tableau m) (cases method m (ERK (tab kernel) tab)))
@@ -51,7 +56,7 @@
       (cases method m
         (ERK (tab kernel)
           (case kernel
-            ((fast) (make-erk-stepper tab (or vspace (make-f64-vspace n)) rhs!))
+            ((float) (make-erk-stepper tab (or vspace (make-f64-vspace n)) rhs!))
             ((rcl) (make-rcl-stepper tab n rhs!)))))))
 
 ) ; end module ode-method

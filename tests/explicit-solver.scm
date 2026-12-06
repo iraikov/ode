@@ -177,7 +177,7 @@
     (test "stop time reached exactly" 2.5 (solver-t s))))
 
 ;;;; Kernels ----------------------------------------------------------
-(test-group "fast and rcl kernels agree"
+(test-group "float and rcl kernels agree"
   (for-each
    (lambda (tab)
      (let ((a (make-ode-solver (erk-method tab) (make-ode-problem n: 2 rhs: osc) fixed-step: 0.05))
@@ -187,7 +187,7 @@
        (solver-init! b 0.0 (f64vector 1.0 0.0))
        (solver-advance! a 2.0 oa)
        (solver-advance! b 2.0 ob)
-       (test-assert (format "~a: |fast - rcl| = ~a" (tableau-name tab) (max-diff oa ob))
+       (test-assert (format "~a: |float - rcl| = ~a" (tableau-name tab) (max-diff oa ob))
                     (< (max-diff oa ob) 1e-13))))
    (list dopri5 oz3 oz4 oz5)))
 
@@ -238,6 +238,8 @@
                          (check! (list-ref row k) (f64vector-ref u 0))
                          (check! (list-ref row (+ k 1)) (f64vector-ref u 1)))
                        '(0.25 0.5 0.75) '(5 7 9))
+             ;; each step starts from the last result
+             (stepper-accept! st)
              (f64vector-set! y 0 (f64vector-ref yn 0))
              (f64vector-set! y 1 (f64vector-ref yn 1))
              (loop (cdr rows) (fp+ t h)))))
@@ -252,7 +254,7 @@
 ;;;; ARKODE reference -------------------------------------------------
 ;; ARKODE's ERKStep, given the same Butcher table and fixed step, forms
 ;; its sums in a different order, so agreement is to rounding error.
-(test-group "fast kernel agrees with ARKODE (same tableau, fixed step)"
+(test-group "float kernel agrees with ARKODE (same tableau, fixed step)"
   (define (vdp t y yd)
     (let ((y0 (f64vector-ref y 0)) (y1 (f64vector-ref y 1)))
       (f64vector-set! yd 0 y1)

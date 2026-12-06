@@ -8,17 +8,23 @@
 ;;;; problem (ode-problem) for its continuous part: its right-hand side is
 ;;;; evaluated with the discrete state and regime flags last set by
 ;;;; hybrid-model-set-discrete!, so that a method (ode-method) binds to a
-;;;; model as to any problem.  The phase-cycle driver
-;;;; executes a step scheduler (ode-step-scheduler): step-scheduler->procedure
-;;;; compiles a scheduler and a table of primitives into a procedure that
-;;;; maps one hybrid state to the next.  make-rcl-engine supplies the
-;;;; primitives: adaptive explicit Runge-Kutta steps with the rcl
-;;;; kernel's error scaling, the step-size controller rcl-controller,
-;;;; and crossing location by Brent's method on the dense output.
+;;;; model as to any problem.
 ;;;;
-;;;; hybrid-solve is a second driver on the general solver (ode-solver)
-;;;; with its event location: it integrates to the next event, applies the
-;;;; responses there and restarts the solver from the new state.
+;;;; The phase-cycle driver is the low-level interface: it executes a
+;;;; step scheduler (ode-step-scheduler), and every hybrid state it
+;;;; passes through, one per phase of the integration cycle, can be
+;;;; examined.  step-scheduler->procedure compiles a scheduler and a
+;;;; table of primitives into a procedure that maps one hybrid state to
+;;;; the next.  make-phase-cycle-engine supplies the primitives: adaptive
+;;;; explicit Runge-Kutta steps with either kernel, a step-size
+;;;; controller (rcl-controller, or a controller of ode-control whose
+;;;; history the hybrid state carries), and crossing location by Brent's
+;;;; method on the dense output.
+;;;;
+;;;; hybrid-solve is the high-level interface, on the general solver
+;;;; (ode-solver) with its event location: it integrates to the next
+;;;; event, applies the responses there and restarts the solver from the
+;;;; new state.
 ;;;;
 ;;;; Model procedures (d and r are #f for a model without regimes), given
 ;;;; to make-hybrid-model as rhs:, cond:, pos:, neg:, dsc: and regime:
@@ -42,15 +48,20 @@
    hybrid-root-tag
    make-controller-state controller-state? controller-state-accepted?
    controller-state-h controller-state-cst controller-state-r controller-state-tevent
+   controller-state-history
    rcl-controller rms-error-norm rcl-controller-update-event subtract-h
    step-scheduler->procedure
-   make-rcl-engine engine-prims engine-stepper
+   make-phase-cycle-engine engine-prims engine-stepper
    make-hybrid-state hybrid-state-ref hybrid-state-fields
    make-hybrid-integral hybrid-run hybrid-solve)
 
   (import (scheme base) (chicken base) (chicken flonum) (chicken fixnum)
           srfi-1 srfi-4 datatype matchable yasos
-          ode-vspace ode-tableau ode-erk ode-events ode-step-scheduler ode-problem ode-method ode-solver)
+          ode-vspace ode-tableau ode-erk ode-events ode-step-scheduler ode-problem ode-method ode-solver
+          (rename (only ode-control controller? controller-propose controller-reset! controller-state
+                        controller-set-state! make-pi-controller make-filter-controller filter-names)
+                  (controller-state controller-snapshot)
+                  (controller-set-state! controller-restore!)))
 
   ;; Fresh copy of an f64vector, and an element-wise copy into dst.
   (define (f64-copy v) (f64-copy-into! (make-f64vector (f64vector-length v)) v))
@@ -130,12 +141,19 @@
 
   ;; Step-size controller state: whether the last step was accepted,
   ;; the step size to try next, the previous and latest error norms,
-  ;; and the shortest time-to-event estimate.
+  ;; the shortest time-to-event estimate, and the error history of the
+  ;; engine's controller: a snapshot taken with controller-state of
+  ;; ode-control, or #f for a fresh history (always #f for
+  ;; rcl-controller, which keeps no history).
   (define-record-type controller-state
-    (make-controller-state accepted? h cst r tevent)
+    (%make-controller-state accepted? h cst r tevent history)
     controller-state?
     (accepted? controller-state-accepted?) (h controller-state-h)
-    (cst controller-state-cst) (r controller-state-r) (tevent controller-state-tevent))
+    (cst controller-state-cst) (r controller-state-r) (tevent controller-state-tevent)
+    (history controller-state-history))
+
+  (define (make-controller-state accepted? h cst r tevent #!optional (history #f))
+    (%make-controller-state accepted? h cst r tevent history))
 
   ;; Root mean square of the elements of es (0 for an empty vector),
   ;; summed from the first element.
@@ -168,8 +186,24 @@
                  (h-next (fpmax (fpmin (fp* ratio h-prev) maxstep) float-eps)))
             (make-controller-state #t h-next cerr cerr tevent)))))
 
+  ;; The controller state after a step of size h with scaled error
+  ;; estimate es, for a controller ctl of ode-control: the step is
+  ;; accepted when the root mean square of es is at most 1, and ctl,
+  ;; given the history in prev (a fresh one when it is #f), proposes the
+  ;; next step size from h.  Proposals are bounded by maxstep above and
+  ;; float-eps below.
+  (define (history-controller ctl es h prev maxstep)
+    (let* ((cerr (rms-error-norm es))
+           (accepted? (not (fp> cerr 1.0)))
+           (history (controller-state-history prev)))
+      (if history (controller-restore! ctl history) (controller-reset! ctl))
+      (let ((h-next (fpmax (fpmin (controller-propose ctl h cerr accepted?) maxstep) float-eps)))
+        (make-controller-state accepted? h-next cerr cerr (controller-state-tevent prev)
+                               (controller-snapshot ctl)))))
+
   ;; After an event: the next step is at most half the smallest decrease
-  ;; of any threshold between ev and ev2 (and at least float-eps).
+  ;; of any threshold between ev and ev2 (and at least float-eps), and
+  ;; the controller's error history starts afresh.
   (define (rcl-controller-update-event st ev ev2)
     (let* ((n (f64vector-length ev))
            (tevent (let loop ((i 0) (ax +inf.0))
@@ -373,8 +407,8 @@
                ((found) (found st))
                ((after) (after st)))))))))
 
-  ;;;; ------------------------------------------------------------
-  ;;;; The rcl engine
+;;;; ------------------------------------------------------------
+  ;;;; The phase-cycle engine
   ;;;; ------------------------------------------------------------
 
   (define-record-type engine
@@ -382,38 +416,140 @@
     engine?
     (prims engine-prims) (stepper engine-stepper))
 
-  ;; The buffer the last adaptive step of the rcl engine wrote its result
+  ;; The buffer the last adaptive step of the engine wrote its result
   ;; into; the response to a located crossing is copied into it.
   (define-record-type engine-buffers
     (make-engine-buffers last-out)
     engine-buffers?
     (last-out engine-buffers-last-out engine-buffers-last-out-set!))
 
+  ;; What the last call of a stepper started from and produced, so that
+  ;; the next call can reuse its stages: whether there was a call, its
+  ;; start time x, copies of its start state y0 and result y1, and the
+  ;; discrete state d and regime flags r it was made with (copies, or
+  ;; #f).
+  (define-record-type stage-memo
+    (make-stage-memo called? x y0 y1 d r)
+    stage-memo?
+    (called? stage-memo-called? stage-memo-called-set!)
+    (x stage-memo-x stage-memo-x-set!)
+    (y0 stage-memo-y0) (y1 stage-memo-y1)
+    (d stage-memo-d stage-memo-d-set!)
+    (r stage-memo-r stage-memo-r-set!))
+
+  ;; Whether f64vectors a and b have equal elements (as fp=).
+  (define (f64-elements=? a b)
+    (let ((n (f64vector-length a)))
+      (and (fx= n (f64vector-length b))
+           (let loop ((i 0))
+             (or (fx= i n)
+                 (and (fp= (f64vector-ref a i) (f64vector-ref b i)) (loop (fx+ i 1))))))))
+
+  ;; Whether discrete states a and b (f64vectors or #f) are equal, and
+  ;; whether regime flags a and b (vectors of booleans or #f) are equal.
+  (define (discrete=? a b) (if a (and b (f64-elements=? a b)) (not b)))
+  (define (regime=? a b)
+    (if a
+        (and b (fx= (vector-length a) (vector-length b))
+             (let loop ((i 0))
+               (or (fx= i (vector-length a))
+                   (and (eq? (vector-ref a i) (vector-ref b i)) (loop (fx+ i 1))))))
+        (not b)))
+
+  ;; Prepares stepper st for a step from (x, y) with discrete state d and
+  ;; regime flags r, by the memo mm of its last call: a retry of the last
+  ;; call (same x, y, d and r) reuses its first stage; a step from the
+  ;; last result (same y, d and r) starts from its last stage, which for
+  ;; a first-same-as-last method is f there; any other step evaluates
+  ;; every stage.
+  (define (stage-memo-prepare! mm st x y d r)
+    (cond ((not (stage-memo-called? mm)) (stepper-invalidate! st))
+          ((and (fp= x (stage-memo-x mm)) (f64-elements=? y (stage-memo-y0 mm))
+                (discrete=? d (stage-memo-d mm)) (regime=? r (stage-memo-r mm)))
+           #t)
+          ((and (f64-elements=? y (stage-memo-y1 mm))
+                (discrete=? d (stage-memo-d mm)) (regime=? r (stage-memo-r mm)))
+           (stepper-accept! st))
+          (else (stepper-invalidate! st))))
+
+  ;; Records a call from (x, y) with d and r that produced y1.
+  (define (stage-memo-record! mm x y y1 d r)
+    (stage-memo-called-set! mm #t)
+    (stage-memo-x-set! mm x)
+    (f64-copy-into! (stage-memo-y0 mm) y)
+    (f64-copy-into! (stage-memo-y1 mm) y1)
+    (stage-memo-d-set! mm (and d (f64-copy d)))
+    (stage-memo-r-set! mm (and r (vector-copy r))))
+
+  ;; The controller of an engine: 'rcl, or a controller of ode-control
+  ;; ('pi, 'i, the name of a digital filter, or a controller object) for
+  ;; error estimates of order q.
+  (define (engine-controller controller q)
+    (cond ((eq? controller 'rcl) #f)
+          ((controller? controller) controller)
+          ((memq controller '(pi i)) (make-pi-controller q kind: controller))
+          ((memq controller (filter-names)) (make-filter-controller q filter: controller))
+          (else (error 'make-phase-cycle-engine
+                       "controller must be 'rcl, 'pi, 'i, a filter name or a controller object"
+                       controller))))
+
   ;; The primitives of the phase-cycle driver for model m, stepping with
-  ;; method (ode-method), an explicit method with the 'rcl kernel whose
-  ;; tableau has an embedded error estimate, such as DOPRI5.  A step is
-  ;; accepted when the root mean square of the scaled error estimate
-  ;; (stepper-scale-error!) is at most 1; rcl-controller proposes the
-  ;; next step size.  The stepper is the method bound to m
+  ;; method (ode-method), an explicit method whose tableau has an
+  ;; embedded error estimate and a continuous extension, such as DOPRI5,
+  ;; with either kernel.  The stepper is the method bound to m
   ;; (method-stepper), a compiled one for a model written in CRUNCH; the
   ;; discrete state and regime flags are set in m before every adaptive
   ;; step.
   ;;
-  ;;   abstol reltol  error tolerances of the step (stepper-scale-error!).
+  ;; The error estimate of a step is scaled by stepper-scale-error!: each
+  ;; component is divided by abstol + reltol |f|, with f the last stage
+  ;; of the step.  The step is accepted when the root mean square of the
+  ;; scaled estimate is at most 1.
+  ;;
+  ;; With either kernel, a step reuses stages of the stepper's last call:
+  ;; a retry from the same point reuses the first stage, and a step from
+  ;; the end of the last step reuses its last stage (the stage f(t + h,
+  ;; y1) of a first-same-as-last method such as DOPRI5), provided the
+  ;; discrete state and regime flags are unchanged.  Because the reuse depends on
+  ;; the engine's last step, a state given to the step procedure out of
+  ;; order gives the same next state only for a right-hand side that does
+  ;; not depend on t; otherwise the two may differ in the last bits.
+  ;;
+  ;;   abstol reltol  error tolerances of the step.
   ;;   maxstep        largest step size the controller proposes.
   ;;   maxiter        bound on retries of one adaptive step.
+  ;;   controller     'rcl (rcl-controller, the default), or a controller
+  ;;                  of ode-control: 'pi, 'i, the name of a digital filter
+  ;;                  (filter-names), or a controller object.  The
+  ;;                  history of an ode-control controller is kept in the
+  ;;                  controller state of the hybrid state, and starts
+  ;;                  afresh after every event.
   ;;   stepper        a stepper (ode-erk's protocol) bound to m's
   ;;                  right-hand side, to use in place of the method's;
-  ;;                  method may then be #f.
+  ;;                  method may then be #f.  Its stages are reused by
+  ;;                  the same rule, through stepper-accept! and
+  ;;                  stepper-invalidate!.
   ;;
   ;; Interpolated states share one buffer, and the response to a
   ;; located crossing is copied into the buffer the last step wrote.
-  (define (make-rcl-engine m method #!key (abstol 1e-6) (reltol 1e-3) (maxstep 0.5) (maxiter 100)
-                           (stepper #f))
-    (unless (or stepper (eq? (method-kernel method) 'rcl))
-      (error 'make-rcl-engine "the rcl engine needs a method with the 'rcl kernel" (method-name method)))
+  (define (make-phase-cycle-engine m method #!key (abstol 1e-6) (reltol 1e-3) (maxstep 0.5)
+                                   (maxiter 100) (controller 'rcl) (stepper #f))
+    (when method
+      (let ((tab (method-tableau method)))
+        (unless (tableau-bhat tab)
+          (error 'make-phase-cycle-engine "the method needs an embedded error estimate" (method-name method)))
+        (unless (tableau-dense tab)
+          (error 'make-phase-cycle-engine "the method needs a continuous extension" (method-name method)))))
     (let* ((n (hybrid-model-n m))
            (st (or stepper (method-stepper method m)))
+           (memo (make-stage-memo #f 0.0 (make-f64vector n 0.0) (make-f64vector n 0.0) #f #f))
+           (ctl (and (not (eq? controller 'rcl))
+                     (engine-controller controller
+                                        (let ((pe (stepper-embedded-order st)))
+                                          (if pe (min pe (stepper-order st)) (stepper-order st))))))
+           (control (if ctl
+                        (lambda (es h cst) (history-controller ctl es h cst maxstep))
+                        (lambda (es h cst) (rcl-controller es h cst maxstep))))
            (err (make-f64vector n 0.0))
            (yi (make-f64vector n 0.0))
            ;; scratch for the conditions evaluated during root finding
@@ -432,19 +568,23 @@
         (let loop ((iter 0) (h h) (cst cst))
           (unless (fx< iter maxiter)
             (error 'adapt-step! "convergence error in adaptive stepper" x h))
+          (stage-memo-prepare! memo st x y d r)
           (stepper-step! st x y h yout err)
+          (stage-memo-record! memo x y yout d r)
           (stepper-scale-error! st err abstol reltol)
-          (let ((cst2 (rcl-controller err h cst maxstep)))
+          (let ((cst2 (control err h cst)))
             (engine-buffers-last-out-set! buffers yout)
             (if (controller-state-accepted? cst2)
                 (values yout h cst2 st)
                 (loop (fx+ iter 1) (controller-state-h cst2) cst2)))))
 
-      ;; The interpolant of the last step, into the shared buffer yi.
+      ;; The interpolant of the last step, into the shared buffer yi.  The
+      ;; end of the step is the memo's copy of the result.
       (define (finterp h w x y)
-        (lambda (theta)
-          (stepper-dense! st theta x h y y yi)
-          yi))
+        (let ((y1 (stage-memo-y1 memo)))
+          (lambda (theta)
+            (stepper-dense! st theta x h y y1 yi)
+            yi)))
 
       (define (interp-at h w x y theta) ((finterp h w x y) theta))
 
@@ -512,13 +652,13 @@
 
       (make-engine prims st)))
 
-  ;; The step procedure for model m on engine eng (by default the rcl
-  ;; engine of method, make-rcl-engine), and its scheduler: (values step
-  ;; sch).
+  ;; The step procedure for model m on engine (by default the engine of
+  ;; method with make-phase-cycle-engine's default options), and its
+  ;; scheduler: (values step sch).
   (define (make-hybrid-integral m #!key (method #f) (engine #f))
     (let* ((sch (hybrid-model-step-scheduler m))
            (eng (or engine
-                    (if method (make-rcl-engine m method)
+                    (if method (make-phase-cycle-engine m method)
                         (error 'make-hybrid-integral "give method: or engine:")))))
       (values (step-scheduler->procedure sch (engine-prims eng)) sch)))
 

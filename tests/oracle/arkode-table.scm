@@ -1,6 +1,6 @@
 ;;;; Write a tableau from the catalog as a C header for arkode-ref.c.
 ;;;; Each coefficient is written as its IEEE-754 bit pattern, so the C
-;;;; program uses exactly the flonums the ode egg's fast kernel uses.
+;;;; program uses exactly the flonums the ode egg's float kernel uses.
 ;;;; Usage: csi -s arkode-table.scm NAME > table.h
 
 (import (scheme base) (chicken base) (chicken format) (chicken process-context)

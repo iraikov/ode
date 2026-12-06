@@ -27,12 +27,15 @@
 ;;;; operation by operation, so that the compiled stepper computes the
 ;;;; same values bit for bit:
 ;;;;
-;;;;   'fast  make-erk-stepper: each stage value, the new solution and the
-;;;;          error estimate are y + h sum_j a_ij k_j accumulated from 0.0
-;;;;          over the nonzero coefficients; FSAL reuse of the last stage.
-;;;;   'rcl   make-rcl-stepper: rational coefficient lists (sums from the
-;;;;          first nonzero numerator, scaled by h/d at the end), every stage
-;;;;          evaluated, its dense output and its error scaling.
+;;;;   'float  make-erk-stepper: each stage value, the new solution and the
+;;;;           error estimate are y + h sum_j a_ij k_j accumulated from 0.0
+;;;;           over the nonzero coefficients.
+;;;;   'rcl    make-rcl-stepper: rational coefficient lists (sums from the
+;;;;           first nonzero numerator, scaled by h/d at the end), its dense
+;;;;           output and its error scaling.
+;;;;
+;;;; Both reuse the first stage on a retry and the last stage of a
+;;;; first-same-as-last method after an accepted step (mode below).
 ;;;;
 ;;;; Kernels of a stepper (all arguments are f64vectors; the context
 ;;;; arguments follow):
@@ -45,7 +48,7 @@
 ;;;;               sc = (t0 h theta); fend is f at the end of the step, used
 ;;;;               by the cubic Hermite fallback of a tableau without a
 ;;;;               continuous extension.
-;;;;   scale-error (sc err k_s), 'rcl only; sc = (abstol reltol).
+;;;;   scale-error (sc err k_s); sc = (abstol reltol).
 ;;;;
 ;;;; Every loop runs over the length of y, so one stepper serves any
 ;;;; dimension.
@@ -54,7 +57,7 @@
 
   (make-crunch-problem crunch-problem? crunch-problem-set-context! crunch-problem-set-discrete!
    crunch-problem-context-types crunch-problem-has-kernel? crunch-problem-stepper-args
-   crunch-problem-link-options
+   crunch-problem-link-options kernel-fsal?
    crunch-problem-call crunch-problem-kernel crunch-problem-procedure
    method->crunch crunch-link make-crunch-stepper)
 
@@ -99,10 +102,10 @@
                 (iota limit)))
 
   ;;;; ------------------------------------------------------------
-  ;;;; The 'fast kernel
+  ;;;; The 'float kernel
   ;;;; ------------------------------------------------------------
 
-  (define (fast-kernels tab names rhs-call extra)
+  (define (float-kernels tab names rhs-call extra)
     (let* ((f (tableau->f64 tab))
            (s (tableau-stages tab))
            (c (f64-tableau-c f))
@@ -215,9 +218,14 @@
         (error 'tableau->crunch "the 'rcl kernel needs a tableau with dense output" (tableau-name tab)))
       (define step
         `(define (,(car names) sc y ynew err ,@ks ytmp tvs ,@extra)
-           (let ((t (f64vector-ref sc 0)) (h (f64vector-ref sc 1)))
-             (f64vector-set! tvs 0 (+ t (* ,(lit (car cs)) h)))
-             ,(rhs-call 'tvs 'y (k-name 0))
+           (let* ((t (f64vector-ref sc 0)) (h (f64vector-ref sc 1)) (mode (f64vector-ref sc 2))
+                  (copy-k1 (= mode 2.0)) (eval-k1 (= mode 0.0)))
+             (if copy-k1
+                 ,(copy-loop (k-name 0) (k-name (- s 1)))
+                 (if eval-k1
+                     (begin (f64vector-set! tvs 0 (+ t (* ,(lit (car cs)) h)))
+                            ,(rhs-call 'tvs 'y (k-name 0)))
+                     (begin)))
              ,@(map (lambda (i)
                       `(begin
                          ,(component-loop
@@ -267,19 +275,24 @@
                                                           (if ,(cadr acc) (+ ,term ,(car acc)) ,term)))
                                            (,have-name (or ,(cadr acc) (not (= ,bsum 0.0)))))
                                       ,(loop (- i 1) (list acc-name have-name))))))))))))))
-      (define scale-error
-        `(define (,(caddr names) sc err klast)
-           (let ((abstol (f64vector-ref sc 0)) (reltol (f64vector-ref sc 1)))
-             (let ((n (f64vector-length err)))
-               (do ((c 0 (+ c 1))) ((= c n))
-                 (f64vector-set! err c
-                                 (* (f64vector-ref err c)
-                                    (/ 1.0 (+ (+ abstol (* reltol (abs (f64vector-ref klast c)))) 1e-30)))))))))
       (list (cons step (append '(f64vector f64vector f64vector f64vector)
                                (map (lambda (k) 'f64vector) ks) '(f64vector f64vector)))
             (cons dense-kernel (append '(f64vector f64vector f64vector f64vector)
-                                       (map (lambda (k) 'f64vector) ks) '(f64vector)))
-            (cons scale-error '(f64vector f64vector f64vector)))))
+                                       (map (lambda (k) 'f64vector) ks) '(f64vector))))))
+
+  ;; The error scaling of both kernels, the operations of
+  ;; scale-error-by-stage! (ode-erk): err_i := err_i * 1/(abstol + reltol
+  ;; |k_s,i| + 1e-30), with sc = (abstol reltol).  Returns (definition .
+  ;; argument types).
+  (define (scale-error-kernel name)
+    (cons `(define (,name sc err klast)
+             (let ((abstol (f64vector-ref sc 0)) (reltol (f64vector-ref sc 1)))
+               (let ((n (f64vector-length err)))
+                 (do ((c 0 (+ c 1))) ((= c n))
+                   (f64vector-set! err c
+                                   (* (f64vector-ref err c)
+                                      (/ 1.0 (+ (+ abstol (* reltol (abs (f64vector-ref klast c)))) 1e-30))))))))
+          '(f64vector f64vector f64vector)))
 
   ;;;; ------------------------------------------------------------
   ;;;; Entry point
@@ -287,26 +300,28 @@
 
   ;; The kernels of a stepper for the explicit tableau tab, as (values
   ;; unit install): a CRUNCH unit (ode-crunch) defining the local names
-  ;; step, dense and (for 'rcl) scale_error, and an alist from step, dense
-  ;; and scale-error to references to those kernels.
+  ;; step, dense and scale_error, and an alist from step, dense and
+  ;; scale-error to references to those kernels.
   ;;
-  ;;   kernel      'fast or 'rcl (see the module header)
+  ;;   kernel      'float or 'rcl (see the module header)
   ;;   unit        the name of the unit; <tableau>_<kernel> by default
   ;;   rhs-call    (lambda (tv y out) ...) returning the call of the
   ;;               right-hand side that writes f(tv[0], y) into out; it
   ;;               refers to a right-hand side in another unit by unit-ref
   ;;   extra-args  list of (name . crunch-type) appended to every kernel's
   ;;               arguments, for rhs-call to use
-  (define (tableau->crunch tab #!key (kernel 'fast) (unit #f) rhs-call (extra-args '()))
+  (define (tableau->crunch tab #!key (kernel 'float) (unit #f) rhs-call (extra-args '()))
     (unless (tableau-explicit? tab)
       (error 'tableau->crunch "tableau is not explicit" (tableau-name tab)))
     (let* ((names '(step dense scale_error))
            (extra (map car extra-args))
            (extra-types (map cdr extra-args))
-           (kernels (case kernel
-                      ((fast) (fast-kernels tab names rhs-call extra))
-                      ((rcl) (rcl-kernels tab names rhs-call extra))
-                      (else (error 'tableau->crunch "kernel must be 'fast or 'rcl" kernel))))
+           (kernels (append
+                     (case kernel
+                       ((float) (float-kernels tab names rhs-call extra))
+                       ((rcl) (rcl-kernels tab names rhs-call extra))
+                       (else (error 'tableau->crunch "kernel must be 'float or 'rcl" kernel)))
+                     (list (scale-error-kernel (caddr names)))))
            (u (make-crunch-unit
                (or unit (sym (symbol->string (tableau-name tab)) "_" (symbol->string kernel)))
                (append-map (lambda (k)
@@ -317,8 +332,8 @@
                            kernels))))
       (values
        u
-       (append (list (cons 'step (unit-ref u 'step)) (cons 'dense (unit-ref u 'dense)))
-               (if (eq? kernel 'rcl) (list (cons 'scale-error (unit-ref u 'scale_error))) '())))))
+       (list (cons 'step (unit-ref u 'step)) (cons 'dense (unit-ref u 'dense))
+             (cons 'scale-error (unit-ref u 'scale_error))))))
 
   ;;;; ------------------------------------------------------------
   ;;;; Stepper over compiled kernels
@@ -333,12 +348,12 @@
   ;; ...) computing the same f, is used only by the Hermite fallback of a
   ;; tableau without FSAL or continuous extension, to evaluate f once at
   ;; the end of the step, as ode-erk does.
-  (define (make-crunch-stepper tab kernels n #!key (kernel 'fast) (extra (lambda () '())) (rhs #f))
+  (define (make-crunch-stepper tab kernels n #!key (kernel 'float) (extra (lambda () '())) (rhs #f))
     (let* ((s (tableau-stages tab))
            (step (alist-ref 'step kernels))
            (dense (alist-ref 'dense kernels))
            (scale-error (alist-ref 'scale-error kernels))
-           (fsal (and (eq? kernel 'fast) (tableau-fsal? tab)))
+           (fsal (kernel-fsal? tab kernel))
            (has-dense (and (tableau-dense tab) #t))
            (has-error (and (tableau-bhat tab) #t))
            (ks (list-tabulate s (lambda (i) (make-f64vector n 0.0))))
@@ -363,11 +378,9 @@
        ((stepper-k1 self) (car ks))
 
        ((stepper-step! self t y h ynew err)
-        ;; mode 0 evaluates k_1, 1 reuses it, 2 copies the last stage into
-        ;; it; the 'rcl kernel evaluates every stage
+        ;; mode 0 evaluates k_1, 1 reuses it, 2 copies the last stage into it
         (let* ((how (stepper-cache-first-stage! cache))
-               (mode (cond ((eq? kernel 'rcl) 0.0)
-                           ((eq? how 'copy) 2.0)
+               (mode (cond ((eq? how 'copy) 2.0)
                            ((eq? how 'reuse) 1.0)
                            (else 0.0))))
           (f64vector-set! sc 0 t) (f64vector-set! sc 1 h) (f64vector-set! sc 2 mode)
@@ -375,8 +388,7 @@
           (apply step sc y ynew (or err dummy-err) (append ks (list ytmp tvs) (extra)))
           (if (fp= mode 0.0) s (fx- s 1))))
 
-       ((stepper-accept! self)
-        (unless (eq? kernel 'rcl) (stepper-cache-accept! cache fsal)))
+       ((stepper-accept! self) (stepper-cache-accept! cache fsal))
 
        ((stepper-invalidate! self) (stepper-cache-invalidate! cache))
 
@@ -397,11 +409,19 @@
           nfe))
 
        ((stepper-scale-error! self err abstol reltol)
-        (unless scale-error
-          (error 'stepper-scale-error! "only the rcl kernel scales its error estimate"))
         (f64vector-set! esc 0 abstol) (f64vector-set! esc 1 reltol)
         (scale-error esc err klast)
         err))))
+
+  ;; Whether the stepper of tab with kernel ('float or 'rcl) reuses its
+  ;; last stage as the next step's first: tab is first-same-as-last, and
+  ;; for 'rcl the coefficient list of its last row is that of b, so that
+  ;; the last stage is f at the new solution.
+  (define (kernel-fsal? tab kernel)
+    (and (tableau-fsal? tab)
+         (or (eq? kernel 'float)
+             (let ((r (tableau->rcl tab)))
+               (equal? (last (rcl-tableau-as r)) (rcl-tableau-bs r))))))
 
   ;;;; ------------------------------------------------------------
   ;;;; CRUNCH problems

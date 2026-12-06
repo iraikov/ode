@@ -58,16 +58,16 @@
                                   (f64vector-ref hv 1)))
       (define (,(P "tw_update") C iv ev ev2)
         (,(rt vdp-rt 'update-event) C (s64vector-ref iv 0) (s64vector-ref iv 1) ev ev2))
-      (define (,(P "tw_adapt") RI C y yout err ,@ks ytmp tvs sc esc ,@extra hv iv out)
+      (define (,(P "tw_adapt") RI C y yout err ,@ks ytmp tvs sc esc MS MY0 MY1 MD MR ,@extra hv iv out)
         (f64vector-set! out 0
-                        (,(rt vdp-rt 'adapt) RI C y yout err ,@ks ytmp tvs sc esc ,@helper-extra
+                        (,(rt vdp-rt 'adapt) RI C y yout err ,@ks ytmp tvs sc esc MS MY0 MY1 MD MR ,@helper-extra
                                              (f64vector-ref hv 0) (f64vector-ref hv 1)
                                              (s64vector-ref iv 0) (s64vector-ref iv 1) (s64vector-ref iv 2)
                                              (f64vector-ref hv 2) (f64vector-ref hv 3) (f64vector-ref hv 4))))
-      (define (,(P "tw_detect") R RI sv y e y2 e2 iv yi ,@ks dsc et tv ,@extra)
+      (define (,(P "tw_detect") R RI sv y e y2 e2 iv yi MY1 ,@ks dsc et tv ,@extra)
         (,(rt lin-rt 'detect) R RI (f64vector-ref sv 0) (f64vector-ref sv 1) (f64vector-ref sv 2) y e
                               (f64vector-ref sv 3) (f64vector-ref sv 4) y2 e2 (s64vector-ref iv 0)
-                              yi ,@ks dsc et tv ,@helper-extra))
+                              yi MY1 ,@ks dsc et tv ,@helper-extra))
       (define (,(P "tw_subtract") H RI hv iv)
         (s64vector-set! iv 2 (,(rt vdp-rt 'hs-subtract) H RI (s64vector-ref iv 0) (f64vector-ref hv 0)
                                                         (s64vector-ref iv 1))))))
@@ -151,7 +151,7 @@
                                              (scale-error . ,(k 'vdp-scale-error)))
                                     2 kernel: 'rcl extra: (lambda () (list p p e0 r0 p p))))
            (m (make-hybrid-model n: 2 rhs: (lambda (t y d r yd) #f)))
-           (eng (make-rcl-engine m #f stepper: st))
+           (eng (make-phase-cycle-engine m #f stepper: st))
            (adapt (cdr (assq 'adapt-step! (engine-prims eng)))))
       (for-each
        (lambda (y0 h0)
@@ -161,6 +161,8 @@
            ((k 'adapt) RI C y0 yc (make-f64vector 2 0.0) (car vks) (cadr vks) (caddr vks) (cadddr vks)
                        (list-ref vks 4) (list-ref vks 5) (list-ref vks 6)
                        (make-f64vector 2 0.0) (make-f64vector 1 0.0) (make-f64vector 4 0.0) (make-f64vector 2 0.0)
+                       (make-f64vector 2 0.0) (make-f64vector 2 0.0) (make-f64vector 2 0.0)
+                       (make-f64vector 0) (make-s64vector 0)
                        p p e0 r0 p p (f64vector 0.0 h0 1e-6 1e-3 0.5) (s64vector 0 1 2) out)
            (receive (yout hu cst2 w) (adapt p p h0 0.0 y0 ys cst)
              (test-assert (format "adaptive step from ~a trying ~a: y, h used, controller" (f64vector->list y0) h0)
@@ -194,7 +196,7 @@
                 (ref-y (and ref (f64vector->list (list-ref ref 4))))
                 (R (make-f64vector 5 0.0)) (RI (make-s64vector 5 0))
                 (yic (make-f64vector 1 0.0)))
-           (apply (k 'detect) R RI (f64vector 0.0 0.0 h x2 0.0) y e y2 e2 (s64vector excl) yic
+           (apply (k 'detect) R RI (f64vector 0.0 0.0 h x2 0.0) y e y2 e2 (s64vector excl) yic y2
                   (append lks (list dsc (make-f64vector 2 0.0) (make-f64vector 1 0.0) p p e0 r0 p p)))
            (let ((got (and (> (s64vector-ref RI 1) 0)
                            (list (vector-ref #(none near mid far) (s64vector-ref RI 1))
@@ -394,4 +396,41 @@
              (ra (rows a (crunch-hybrid-run! a +inf.0 max-steps: 300)))
              (rb (rows b (crunch-hybrid-run! b +inf.0 max-steps: 300))))
         (test "interpreted iafrefr driver equals compiled" 0 (count-mismatches ra rb)))))
+
+  ;; the 'float kernel: the compiled drivers reproduce dynamics.sml with
+  ;; the floating-point DOPRI5 stepper (the model/fdp/rcl runs of the
+  ;; options oracle), and equal the Scheme driver with the same method
+  (let ((fmethod (erk-method dopri5 kernel: 'float))
+        (KF (models))
+        (options (read-all (data-file "dynamics-traj-options.scm"))))
+    (test-assert "the float-kernel drivers compile"
+                 (crunch-hybrid-link (map (lambda (m) (cons (cdr m) fmethod)) KF) cache-directory: cache))
+    (for-each
+     (lambda (setup)
+       (match setup
+         ((name y0 e0 d0 r0 sm)
+          (let* ((run (string->symbol (string-append (symbol->string name) "/fdp/rcl")))
+                 (lines (map oracle-line->values (cdr (filter (lambda (l) (eq? (car l) run)) options))))
+                 (ctx (crunch-hybrid-context-reset!
+                       (make-crunch-hybrid-context (cdr (assq name KF)) fmethod capacity: 64)
+                       0.0 y0 0.001 e0: e0 d0: d0 r0: r0))
+                 (count (crunch-hybrid-run! ctx +inf.0 max-steps: (length lines)))
+                 (ours (rows ctx count)))
+            (let ((want (length lines)))
+              (test (format "~a, float kernel: ~a states recorded" name want) want count))
+            (test (format "~a, float kernel: compiled driver reproduces dynamics.sml" name)
+                  0 (count-mismatches lines (map record->line ours)))
+            (let-values (((step sch) (make-hybrid-integral sm method: fmethod)))
+              (let loop ((st (step (make-hybrid-state sm sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0)))
+                         (ours ours) (bad 0))
+                (if (null? ours)
+                    (test (format "~a, float kernel: compiled driver equals the Scheme driver (cx, controller)" name)
+                          0 bad)
+                    (let* ((c (hybrid-state-ref sch st 'cst))
+                           (want (list (hybrid-state-ref sch st 'x) (hybrid-state-ref sch st 'cx)
+                                       (list (controller-state-h c) (controller-state-cst c) (controller-state-r c)
+                                             (controller-state-tevent c) (controller-state-accepted? c))))
+                           (got (list (car (car ours)) (cadr (car ours)) (list-ref (car ours) 4))))
+                      (loop (step st) (cdr ours) (if (equal? want got) bad (+ bad 1)))))))))))
+     setups))
   (delete-directory cache #t))

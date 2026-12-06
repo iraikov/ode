@@ -40,6 +40,20 @@
    cond: (lambda (t y e d r eout) (f64vector-set! eout 0 (fp- (f64vector-ref y 0) iaf-theta)) eout)
    pos: iaf-pos neg: copy-neg))
 
+;; The same neuron with a sinusoidal input current Iamp sin(omega t): a
+;; right-hand side that depends on t, so that a reused stage evaluated at
+;; t + h differs from one evaluated at the next step's time.
+(define forced-Iamp 10.0) (define forced-omega 0.5)
+(define forced-model
+  (make-hybrid-model
+   n: 1 nev: 1
+   rhs: (lambda (t y d r ydot)
+          (f64vector-set! ydot 0 (fp/ (fp+ (fp+ (fp* (fpneg iaf-gL) (fp- (f64vector-ref y 0) iaf-vL)) iaf-Isyn)
+                                           (fp* forced-Iamp (fpsin (fp* forced-omega t))))
+                                      iaf-C)))
+   cond: (lambda (t y e d r eout) (f64vector-set! eout 0 (fp- (f64vector-ref y 0) iaf-theta)) eout)
+   pos: iaf-pos neg: copy-neg))
+
 ;; The same neuron with a refractory regime of length trefr after each
 ;; spike, during which v is held.
 (define iafrefr-model
@@ -113,6 +127,47 @@
      (list #f #f (f64vector 0.0))
      (list #f #f (vector #t #f)))))
 
+(test-group "phase-cycle engine options reproduce dynamics.sml bit for bit"
+  (import (only (chicken string) string-split))
+  ;; runs named model/stepper/controller: rkdp is the 'rcl kernel, fdp
+  ;; the 'float kernel.  The forced model's right-hand side depends on t,
+  ;; so its runs also check that stages are reused at the same points.
+  (let ((oracle (read-all (data-file "dynamics-traj-options.scm"))))
+    (for-each
+     (lambda (run)
+       (let* ((parts (map string->symbol (string-split (symbol->string run) "/")))
+              (name (car parts))
+              (kernel (if (eq? (cadr parts) 'fdp) 'float 'rcl))
+              (controller (caddr parts))
+              (setup (alist-ref name
+                                `((vdp ,vdp-model ,(f64vector -0.25 1.0) #f #f #f)
+                                  (iaf ,iaf-model ,(f64vector -65.0) ,(f64vector -inf.0) #f #f)
+                                  (forced ,forced-model ,(f64vector -65.0) ,(f64vector -inf.0) #f #f)
+                                  (iafrefr ,iafrefr-model ,(f64vector -65.0) ,(f64vector -inf.0 -inf.0)
+                                           ,(f64vector 0.0) ,(vector #t #f)))))
+              (m (car setup)))
+         (let-values (((step sch)
+                       (make-hybrid-integral
+                        m engine: (make-phase-cycle-engine m (erk-method dopri5 kernel: kernel)
+                                                           controller: controller))))
+           (let* ((lines (filter (lambda (l) (eq? (car l) run)) oracle))
+                  (st0 (make-hybrid-state m sch 0.0 (cadr setup) 0.001
+                                          e0: (caddr setup) d0: (cadddr setup) r0: (list-ref setup 4))))
+             (let loop ((lines lines) (st st0) (k 0) (first-bad #f) (nbad 0))
+               (if (null? lines)
+                   (test-assert (format "~a: ~a states, first mismatch at ~a" run k first-bad)
+                                (and (> k 500) (= nbad 0)))
+                   (let* ((expected (oracle-line->values (car lines)))
+                          (ours (state->line sch st))
+                          (ok (equal? expected ours)))
+                     (unless (or ok first-bad)
+                       (print "  oracle: " expected)
+                       (print "  ours:   " ours))
+                     (loop (cdr lines) (step st) (+ k 1)
+                           (or first-bad (and (not ok) k))
+                           (if ok nbad (+ nbad 1))))))))))
+     (delete-duplicates (map car oracle)))))
+
 ;;;; Closed-form event times
 
 ;; Steps st until the root is RootFound; returns (x . i) or #f after
@@ -156,7 +211,7 @@
      regime: (and regime? (lambda (e r) r))))
   (define (run conds max-steps #!key (regime? #f) (a 1.0) (x0 0.0))
     (let* ((m (linear-model conds regime?))
-           (eng (make-rcl-engine m #f stepper: (linear-stepper a))))
+           (eng (make-phase-cycle-engine m #f stepper: (linear-stepper a))))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (run-until-found
          step sch
@@ -224,7 +279,7 @@
                         (f64vector-set! eout 1 (fp- t c1))
                         eout)
                pos: (lambda (t y e d r yout) (f64vector-set! yout 0 (f64vector-ref y 0)) yout)))
-           (eng (make-rcl-engine m #f stepper: stepper)))
+           (eng (make-phase-cycle-engine m #f stepper: stepper)))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (let loop ((st (make-hybrid-state m sch 0.0 (f64vector 0.0) h0 e0: (f64vector (- c0) (- c1))))
                    (k 0))
@@ -258,7 +313,7 @@
   ;; Collects the times of RootFound states up to tmax.
   (define (event-times m tmax #!key (y0 #f) (e0 #f) (d0 #f) (r0 #f) (abstol 1e-10) (reltol 1e-10)
                        (maxstep 0.5))
-    (let ((eng (make-rcl-engine m (erk-method dopri5 kernel: 'rcl) abstol: abstol reltol: reltol maxstep: maxstep)))
+    (let ((eng (make-phase-cycle-engine m (erk-method dopri5 kernel: 'rcl) abstol: abstol reltol: reltol maxstep: maxstep)))
       (let-values (((step sch) (make-hybrid-integral m engine: eng)))
         (let ((times '()))
           (hybrid-run step sch (make-hybrid-state m sch 0.0 y0 0.001 e0: e0 d0: d0 r0: r0) tmax
@@ -325,3 +380,84 @@
     (let ((ts (event-times ball 2.9 y0: (f64vector h0 0.0) e0: (f64vector -1.0))))
       (test-assert "bouncing ball, maxstep 0.5: spurious repeated bounce after the fifth"
                    (and (> (length ts) 5) (< (abs (- (list-ref ts 5) (list-ref ts 4))) 1e-12))))))
+
+(test-group "phase-cycle engine: kernels and controllers"
+  (import (only ode-control pi-state?) ode-method)
+  ;; iaf with a count of right-hand side evaluations.
+  (define nrhs 0)
+  (define counted-iaf
+    (make-hybrid-model
+     n: 1 nev: 1
+     rhs: (lambda (t y d r ydot)
+            (set! nrhs (+ nrhs 1))
+            (f64vector-set! ydot 0 (/ (+ (* (- iaf-gL) (- (f64vector-ref y 0) iaf-vL)) iaf-Isyn) iaf-C)))
+     cond: (lambda (t y e d r eout) (f64vector-set! eout 0 (- (f64vector-ref y 0) iaf-theta)) eout)
+     pos: (lambda (t y e d r yout)
+            (f64vector-set! yout 0 (if (signal-gte (f64vector-ref e 0) 0.0) iaf-vreset (f64vector-ref y 0)))
+            yout)))
+  ;; The states of a run to tmax with the given kernel and controller.
+  (define (states kernel controller tmax)
+    (let ((eng (make-phase-cycle-engine counted-iaf (erk-method dopri5 kernel: kernel)
+                                        abstol: 1e-10 reltol: 1e-10 controller: controller)))
+      (let-values (((step sch) (make-hybrid-integral counted-iaf engine: eng)))
+        (set! nrhs 0)
+        (let ((acc '()))
+          (hybrid-run step sch (make-hybrid-state counted-iaf sch 0.0 (f64vector iaf-vreset) 0.001) tmax
+                      on-state: (lambda (st) (set! acc (cons st acc))))
+          (values sch (reverse acc))))))
+  (define (tag sch st) (hybrid-root-tag (hybrid-state-ref sch st 'root)))
+  (define T (let ((vinf (+ iaf-vL (/ iaf-Isyn iaf-gL))) (tau (/ iaf-C iaf-gL)))
+              (* tau (log (/ (- iaf-vreset vinf) (- iaf-theta vinf))))))
+
+  (for-each
+   (lambda (kernel)
+     (for-each
+      (lambda (controller)
+        (let-values (((sch sts) (states kernel controller 100.0)))
+          (let* ((ts (filter-map (lambda (st) (and (eq? (tag sch st) 'found) (hybrid-state-ref sch st 'x))) sts))
+                 (err (fold (lambda (t k acc) (max acc (abs (- t (* (+ k 1) T))))) 0.0 ts (iota (length ts)))))
+            (test-assert (format "~a kernel, ~a controller: ~a spikes at k T, max error ~a"
+                                 kernel controller (length ts) err)
+                         (and (= (length ts) (inexact->exact (floor (/ 100.0 T)))) (< err 1e-7))))))
+      '(rcl pi i h211b h312pid)))
+   '(rcl float))
+
+  ;; Both kernels take the same steps with the same evaluations: a retry
+  ;; reuses the first stage, a step from the last result reuses the last
+  ;; stage of DOPRI5, and only the first step and the step after each
+  ;; response evaluate all seven stages.
+  (let*-values (((sch-r sts-r) (states 'rcl 'rcl 100.0))
+                ((n-rcl) nrhs)
+                ((sch-f sts-f) (states 'float 'rcl 100.0))
+                ((n-float) nrhs))
+    (test "rcl and float kernels: the same number of states" (length sts-r) (length sts-f))
+    (test "rcl and float kernels: the same number of evaluations" n-rcl n-float)
+    (let ((spikes (length (filter (lambda (st) (eq? (tag sch-r st) 'found)) sts-r))))
+      (test-assert (format "~a evaluations: 6 per attempt, and one more at the start and after each of ~a spikes"
+                           n-rcl spikes)
+                   (= 0 (modulo (- n-rcl (+ spikes 1)) 6)))))
+
+  ;; The controller state carries the history of an ode-control
+  ;; controller, which starts afresh after every response.
+  (let-values (((sch sts) (states 'float 'pi 100.0)))
+    (define (history st) (controller-state-history (hybrid-state-ref sch st 'cst)))
+    ;; neither the initial state nor the probe step after a response
+    ;; consults the controller, so the first step state and one step
+    ;; state per spike have no history
+    (let ((steps (filter (lambda (st) (eq? (tag sch st) 'step)) sts))
+          (spikes (length (filter (lambda (st) (eq? (tag sch st) 'found)) sts))))
+      (test-assert "pi controller: every history is a pi-state or none"
+                   (every (lambda (st) (or (not (history st)) (pi-state? (history st)))) sts))
+      (test "pi controller: step states without history: the first, and one per spike"
+            (+ spikes 1) (length (filter (lambda (st) (not (history st))) steps))))
+    (test-assert "pi controller: no history right after a response"
+                 (every (lambda (st) (not (history st)))
+                        (filter (lambda (st) (eq? (tag sch st) 'after)) sts))))
+  (let-values (((sch sts) (states 'rcl 'rcl 20.0)))
+    (test-assert "rcl controller: no history"
+                 (every (lambda (st) (not (controller-state-history (hybrid-state-ref sch st 'cst)))) sts)))
+
+  (test-assert "unknown controller name is an error"
+               (raises? (lambda () (make-phase-cycle-engine counted-iaf (erk-method dopri5) controller: 'nonesuch))))
+  (test-assert "a method without a continuous extension is an error"
+               (raises? (lambda () (make-phase-cycle-engine counted-iaf (erk-method heun-euler))))))

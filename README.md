@@ -67,7 +67,7 @@ or, from a checkout, `chicken-install` in this directory.
 | `ode-events` | Tolerant comparisons, crossing classification, root finders (Brent, Illinois, secant, bisection), event locator |
 | `ode-solver` | Initial value problem solver (`make-ode-solver`) |
 | `ode-step-scheduler` | The step-scheduler IR: flat-step and phase-cycle schedulers |
-| `ode-hybrid` | Hybrid models (`make-hybrid-model`), the low-level phase-cycle driver (`make-hybrid-integral`, `hybrid-run`), and the high-level `hybrid-solve` on the general solver |
+| `ode-hybrid` | Hybrid models (`make-hybrid-model`), the low-level phase-cycle driver (`make-hybrid-integral`, `hybrid-run`) with its engine (`make-phase-cycle-engine`: either kernel, rcl, PI or filter controllers), and the high-level `hybrid-solve` on the general solver |
 | `ode-crunch` | CRUNCH units (`crunch-unit`, `unit-ref`), linking, compiling, caching and loading generated modules |
 | `ode-codegen` | Problems written in CRUNCH (`make-crunch-problem`), steppers generated for them (`method->crunch`, `crunch-link`) |
 | `ode-crunch-hybrid` | Hybrid models written in CRUNCH (`make-crunch-hybrid-model`), step schedulers compiled to native code (`crunch-hybrid-link`) and their run contexts |
@@ -87,7 +87,8 @@ The `examples` directory holds runnable programs; run each with
 | `crunch-units.scm` | CRUNCH units, references between them, and linking |
 | `controllers.scm` | Step-size controllers, including digital filters, on Van der Pol with mu = 20 |
 | `pinsky-rinzel.scm` | The Pinsky-Rinzel two-compartment CA3 neuron, with somatic spikes located as solver events and grouped into bursts |
-| `izhfs.scm` | Izhikevich's fast-spiking interneuron as a hybrid model, on the phase-cycle driver and on `hybrid-solve` |
+| `izhfs.scm` | Izhikevich's fast-spiking interneuron as a hybrid model, on the phase-cycle driver and on `hybrid-solve`, and the phase-cycle engine's kernel and controller options |
+| `crunch-izhfs.scm` | The same interneuron written in CRUNCH: the compiled driver with each kernel, the phase-cycle driver and `hybrid-solve` on the CRUNCH model, timed over 1000 ms |
 
 ### Solving an initial value problem
 
@@ -204,14 +205,41 @@ A hybrid model is also a problem for its continuous part, so
   the controller state and the current phase, read with
   `hybrid-state-ref`. A program can examine every state, stop and
   resume at any phase, and replace the primitives of the cycle by
-  passing its own engine; `make-rcl-engine` builds the default one.
+  passing its own engine; `make-phase-cycle-engine` builds the default one.
   This makes the driver suitable for analysing the integration itself
   and for custom extensions, and it is the interface that is compiled
   to native code (next section).
 
 The two interfaces have different default tolerances (reltol 1e-3 for
-`make-rcl-engine`, rtol 1e-8 for `hybrid-solve`); give both the same
+`make-phase-cycle-engine`, rtol 1e-8 for `hybrid-solve`); give both the same
 tolerances to compare them.
+
+The engine of the phase-cycle driver steps with the kernel of its
+method and a step-size controller of its own:
+
+- **Kernel.** The method's kernel sets the arithmetic: `'rcl` (rational
+  coefficient lists: integer numerators over a common denominator,
+  scaled by h/d once per sum) or `'float` (each coefficient rounded to
+  a double). With either, a retried step reuses its first stage, and a
+  step that starts where the last one ended, with the same discrete
+  state and regime flags, reuses the last stage of a first-same-as-last
+  method such as DOPRI5.
+- **Controller.** `controller:` is `'rcl` (the default, an integral
+  controller), `'pi`, `'i`, the name of a digital filter of
+  `ode-control` such as `'h211b`, or a controller object. The
+  controller's error history is part of the controller state of every
+  hybrid state (`controller-state-history`), and starts afresh after
+  each event.
+- **Error measure.** For both kernels, each component of the error
+  estimate is divided by atol + rtol |f|, with f the last stage of the
+  step, and the step is accepted when the root mean square is at most 1.
+
+For example, `(make-phase-cycle-engine izhfs (erk-method dopri5 kernel: 'float) controller: 'h211b)`.
+Reusing stages depends on the engine's previous step, so a run resumed
+from an earlier saved state gives the same states only when the
+right-hand side does not depend on t; otherwise they may differ in the
+last bits. The compiled driver takes either kernel, with the default
+controller.
 
 As an example, a fast-spiking interneuron in the form of Izhikevich's
 simple model, with v in mV and t in ms: v is reset to c when it reaches
@@ -253,7 +281,7 @@ vpeak, and u relaxes to a cubic function of v.
 ;; Low level: the number of states in each phase of the cycle
 (let-values (((step sch)
               (make-hybrid-integral
-               izhfs engine: (make-rcl-engine izhfs (erk-method dopri5 kernel: 'rcl)
+               izhfs engine: (make-phase-cycle-engine izhfs (erk-method dopri5 kernel: 'rcl)
                                               reltol: rtol abstol: atol))))
   (let ((counts (map (lambda (tag) (cons tag 0)) '(before step found after))))
     (hybrid-run step sch (make-hybrid-state izhfs sch 0.0 y0 0.001) 100.0
@@ -274,8 +302,8 @@ spike times from both interfaces.
 
 A hybrid CRUNCH model describes each of its kernels by the roles of
 its parameters (time, state, thresholds, discrete state, regime flags,
-output). The step scheduler, the kernels and a stepper are compiled
-into one `run` kernel. A run context holds that kernel's buffers. Each
+output). The step scheduler, the kernels and a stepper (either kernel)
+are compiled into one `run` kernel, with the engine's default controller. A run context holds that kernel's buffers. Each
 call to `crunch-hybrid-run!` integrates to a given time in native
 code, records every state, and can be resumed. The body of a unit is
 quasiquoted, so `,name` inserts the value of a Scheme constant into

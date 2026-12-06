@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Tests for CRUNCH problems and the steppers generated for them
 ;;;; (ode-codegen): for every explicit tableau of the catalog, the compiled
-;;;; 'fast stepper equals make-erk-stepper and the compiled 'rcl stepper
+;;;; 'float stepper equals make-erk-stepper and the compiled 'rcl stepper
 ;;;; equals make-rcl-stepper on the Scheme twin of the problem, bit for bit
 ;;;; (steps, error estimates, dense output, FSAL reuse); the compiled 'rcl
 ;;;; stepper reproduces salt's rk.sml trace; the interpreted module
@@ -135,6 +135,8 @@
                            (check! (list-ref row k) (f64vector-ref u 0))
                            (check! (list-ref row (+ k 1)) (f64vector-ref u 1)))
                          '(0.25 0.5 0.75) '(5 7 9))
+               ;; each step starts from the last result
+               (stepper-accept! st)
                (f64vector-set! y 0 (f64vector-ref yn 0))
                (f64vector-set! y 1 (f64vector-ref yn 1))
                (loop (cdr rows) (fp+ t h)))))

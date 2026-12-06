@@ -26,4 +26,12 @@ mlton -default-ann "allowFFI true" -mlb-path-var "RK_LIB $salt_lib/rk" \
       -output "$out/dynamics-traj" dynamics-traj.mlb
 "$out/dynamics-traj" > ../data/dynamics-traj.scm
 echo "wrote tests/data/dynamics-traj.scm"
+mlton -default-ann "allowFFI true" -mlb-path-var "RK_LIB $salt_lib/rk" \
+      -mlb-path-var "DYNAMICS_LIB $salt_lib/dynamics" -mlb-path-var "PRIOQ_LIB $salt_lib/prioq" \
+      -mlb-path-var "STATE_LIB $salt_lib/state" -mlb-path-var "MODEL_LIB $salt_lib/model" \
+      -mlb-path-var "PRINTF_LIB $salt_lib/printf" -mlb-path-var "FINDROOT_LIB $salt_lib/findroot" \
+      -mlb-path-var "MLTON_CHECK ${MLTON_CHECK:-$HOME/src/scheme/salt/mlton-check}" \
+      -output "$out/dynamics-traj-options" dynamics-traj-options.mlb
+"$out/dynamics-traj-options" > ../data/dynamics-traj-options.scm
+echo "wrote tests/data/dynamics-traj-options.scm"
 echo "wrote tests/data/rcl-salt.scm, tests/data/rcl-rklib.scm and tests/data/rk-sml-steps-vdp.scm"

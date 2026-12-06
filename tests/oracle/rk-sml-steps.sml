@@ -12,6 +12,11 @@ struct
   fun sum (a, b, y) = RealArrayState.binop Real.+ a b y
   fun mul (a, b, y) = RealArrayState.binop Real.* a b y
   fun apply (f, x, y) = RealArrayState.unop f x y
+  fun equal (a, b) =
+      let val n = RealArrayState.length a
+          fun loop i = i = n orelse (Real.== (RealArrayState.getindex (a, i), RealArrayState.getindex (b, i))
+                                     andalso loop (i + 1))
+      in n = RealArrayState.length b andalso loop 0 end
   val show = RealArrayState.show
 end
 
